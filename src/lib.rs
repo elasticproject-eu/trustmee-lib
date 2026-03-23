@@ -1,6 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 
@@ -8,6 +13,10 @@ wasmtime::component::bindgen!({
     path: "wit",
     world: "verifier",
 });
+
+const DEFAULT_CACHE_DIR: &str = ".wasm-verification-component-cache";
+const DEFAULT_COMPILED_COMPONENT_CACHE_SUBDIR: &str = "wasmtime-compiled-components";
+const DEFAULT_COMPILED_COMPONENT_CACHE_CONFIG: &str = "wasmtime-cache-config.toml";
 
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
@@ -18,7 +27,7 @@ pub struct VerifyOptions {
 impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
-            cache_dir: PathBuf::from(".wasm-verification-component-cache"),
+            cache_dir: default_cache_dir(),
             pccs_url: None,
         }
     }
@@ -26,30 +35,34 @@ impl Default for VerifyOptions {
 
 pub struct WasmVerificationComponent {
     engine: Engine,
+    loaded_components: RwLock<HashMap<[u8; 32], LoadedWasmComponent>>,
 }
 
+#[derive(Clone)]
 pub struct LoadedWasmComponent {
-    component: Component,
+    inner: Arc<LoadedWasmComponentInner>,
+}
+
+struct LoadedWasmComponentInner {
+    pre: VerifierPre<HostState>,
 }
 
 impl WasmVerificationComponent {
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
+        config
+            .cache_config_load(ensure_default_compile_cache_config()?)
+            .context("load wasmtime compiled component cache configuration")?;
+
         let engine = Engine::new(&config).context("create wasmtime engine")?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            loaded_components: RwLock::new(HashMap::new()),
+        })
     }
 
     pub fn verify_bytes(
-        &self,
-        component_bytes: &[u8],
-        evidence_bytes: &[u8],
-        options: &VerifyOptions,
-    ) -> Result<Value> {
-        self.verify_bytes_with_expected_data(component_bytes, evidence_bytes, None, None, options)
-    }
-
-    pub fn verify_bytes_with_expected_data(
         &self,
         component_bytes: &[u8],
         evidence_bytes: &[u8],
@@ -64,7 +77,7 @@ impl WasmVerificationComponent {
             .load_component(component_bytes)
             .context("load wasm verifier component")?;
 
-        self.verify_loaded_component_with_expected_data(
+        self.verify_loaded_component(
             &component,
             evidence_bytes,
             expected_report_data,
@@ -74,27 +87,30 @@ impl WasmVerificationComponent {
     }
 
     pub fn load_component(&self, component_bytes: &[u8]) -> Result<LoadedWasmComponent> {
+        let component_hash = hash_component(component_bytes);
+        if let Some(component) = self.get_cached_component(&component_hash)? {
+            return Ok(component);
+        }
+
         let component = Component::from_binary(&self.engine, component_bytes)
             .context("compile wasm verifier component")?;
-        Ok(LoadedWasmComponent { component })
+        let pre = create_preloaded_bindings(&self.engine, &component)?;
+        let loaded = LoadedWasmComponent {
+            inner: Arc::new(LoadedWasmComponentInner { pre }),
+        };
+
+        let mut cached_components = self
+            .loaded_components
+            .write()
+            .map_err(|_| anyhow!("component cache lock poisoned"))?;
+
+        Ok(cached_components
+            .entry(component_hash)
+            .or_insert_with(|| loaded.clone())
+            .clone())
     }
 
     pub fn verify_loaded_component(
-        &self,
-        component: &LoadedWasmComponent,
-        evidence_bytes: &[u8],
-        options: &VerifyOptions,
-    ) -> Result<Value> {
-        self.verify_loaded_component_with_expected_data(
-            component,
-            evidence_bytes,
-            None,
-            None,
-            options,
-        )
-    }
-
-    pub fn verify_loaded_component_with_expected_data(
         &self,
         component: &LoadedWasmComponent,
         evidence_bytes: &[u8],
@@ -105,15 +121,14 @@ impl WasmVerificationComponent {
         std::fs::create_dir_all(&options.cache_dir)
             .with_context(|| format!("create {}", options.cache_dir.display()))?;
 
-        let mut linker = Linker::<HostState>::new(&self.engine);
-        wasmtime_wasi::add_to_linker_sync(&mut linker).context("link wasi")?;
-        wasmtime_wasi_http::add_only_http_to_linker_sync(&mut linker).context("link wasi-http")?;
-
         let state = HostState::new(&options.cache_dir)?;
         let mut store = Store::new(&self.engine, state);
 
-        let bindings = Verifier::instantiate(&mut store, &component.component, &linker)
-            .context("instantiate verifier component")?;
+        let bindings = component
+            .inner
+            .pre
+            .instantiate(&mut store)
+            .context("instantiate preloaded verifier component")?;
         let verifier_iface = bindings.trustee_verifier_verifier_interface();
         let verifier = verifier_iface.verifier();
         let verifier_resource = verifier
@@ -159,6 +174,8 @@ impl WasmVerificationComponent {
         &self,
         component_path: impl AsRef<Path>,
         evidence_path: impl AsRef<Path>,
+        expected_report_data: Option<&[u8]>,
+        expected_init_data_hash: Option<&[u8]>,
         options: &VerifyOptions,
     ) -> Result<Value> {
         let component_path = component_path.as_ref();
@@ -169,8 +186,79 @@ impl WasmVerificationComponent {
         let evidence_bytes = std::fs::read(evidence_path)
             .with_context(|| format!("read {}", evidence_path.display()))?;
 
-        self.verify_bytes(&component_bytes, &evidence_bytes, options)
+        self.verify_bytes(
+            &component_bytes,
+            &evidence_bytes,
+            expected_report_data,
+            expected_init_data_hash,
+            options,
+        )
     }
+
+    fn get_cached_component(
+        &self,
+        component_hash: &[u8; 32],
+    ) -> Result<Option<LoadedWasmComponent>> {
+        let cached_components = self
+            .loaded_components
+            .read()
+            .map_err(|_| anyhow!("component cache lock poisoned"))?;
+        Ok(cached_components.get(component_hash).cloned())
+    }
+}
+
+fn default_cache_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_CACHE_DIR)
+}
+
+fn default_compile_cache_dir() -> Result<PathBuf> {
+    let current_dir = std::env::current_dir().context("get current working directory")?;
+    Ok(current_dir
+        .join(DEFAULT_CACHE_DIR)
+        .join(DEFAULT_COMPILED_COMPONENT_CACHE_SUBDIR))
+}
+
+fn default_compile_cache_config_path() -> Result<PathBuf> {
+    let current_dir = std::env::current_dir().context("get current working directory")?;
+    Ok(current_dir
+        .join(DEFAULT_CACHE_DIR)
+        .join(DEFAULT_COMPILED_COMPONENT_CACHE_CONFIG))
+}
+
+fn ensure_default_compile_cache_config() -> Result<PathBuf> {
+    let cache_dir = default_compile_cache_dir()?;
+    std::fs::create_dir_all(&cache_dir)
+        .with_context(|| format!("create {}", cache_dir.display()))?;
+
+    let config_path = default_compile_cache_config_path()?;
+    if !config_path.exists() {
+        let config_contents = format!(
+            "[cache]\nenabled = true\ndirectory = \"{}\"\n",
+            cache_dir.display()
+        );
+        std::fs::write(&config_path, config_contents)
+            .with_context(|| format!("write {}", config_path.display()))?;
+    }
+
+    Ok(config_path)
+}
+
+fn create_preloaded_bindings(
+    engine: &Engine,
+    component: &Component,
+) -> Result<VerifierPre<HostState>> {
+    let mut linker = Linker::<HostState>::new(engine);
+    wasmtime_wasi::add_to_linker_sync(&mut linker).context("link wasi")?;
+    wasmtime_wasi_http::add_only_http_to_linker_sync(&mut linker).context("link wasi-http")?;
+
+    let instance_pre = linker
+        .instantiate_pre(component)
+        .context("create instance pre for verifier component")?;
+    VerifierPre::new(instance_pre).context("create typed verifier pre bindings")
+}
+
+fn hash_component(component_bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(component_bytes).into()
 }
 
 fn add_pccs_url_to_evidence(evidence_bytes: &[u8], pccs_url: Option<&str>) -> Result<Vec<u8>> {
@@ -192,19 +280,14 @@ fn add_pccs_url_to_evidence(evidence_bytes: &[u8], pccs_url: Option<&str>) -> Re
     }
 }
 
-pub fn verify_evidence(component_bytes: &[u8], evidence_bytes: &[u8]) -> Result<Value> {
-    let verifier = WasmVerificationComponent::new()?;
-    verifier.verify_bytes(component_bytes, evidence_bytes, &VerifyOptions::default())
-}
-
-pub fn verify_evidence_with_expected_data(
+pub fn verify_evidence(
     component_bytes: &[u8],
     evidence_bytes: &[u8],
     expected_report_data: Option<&[u8]>,
     expected_init_data_hash: Option<&[u8]>,
 ) -> Result<Value> {
     let verifier = WasmVerificationComponent::new()?;
-    verifier.verify_bytes_with_expected_data(
+    verifier.verify_bytes(
         component_bytes,
         evidence_bytes,
         expected_report_data,
@@ -253,5 +336,38 @@ impl wasmtime_wasi_http::WasiHttpView for HostState {
 
     fn ctx(&mut self) -> &mut wasmtime_wasi_http::WasiHttpCtx {
         &mut self.http
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_compile_cache_dir, WasmVerificationComponent};
+    use std::{path::PathBuf, sync::Arc};
+
+    fn project_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn test_default_compile_cache_dir_is_absolute() {
+        let dir = default_compile_cache_dir().expect("resolve compile cache dir");
+        assert!(dir.is_absolute());
+    }
+
+    #[test]
+    fn test_load_component_reuses_cached_instance_pre() {
+        let verifier = WasmVerificationComponent::new().expect("create verifier");
+        let component_path = project_root().join("test_data/snp_verifier_component.wasm");
+        let component_bytes = std::fs::read(&component_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", component_path.display()));
+
+        let first = verifier
+            .load_component(&component_bytes)
+            .expect("load component first time");
+        let second = verifier
+            .load_component(&component_bytes)
+            .expect("load component second time");
+
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
     }
 }

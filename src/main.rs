@@ -37,7 +37,7 @@ fn main() -> Result<()> {
         pccs_url: args.pccs_url,
     };
 
-    let result = verifier.verify_paths(&args.component, &args.evidence, &options)?;
+    let result = verifier.verify_paths(&args.component, &args.evidence, None, None, &options)?;
     if args.compact {
         println!("{}", serde_json::to_string(&result)?);
     } else {

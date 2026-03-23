@@ -2080,6 +2080,7 @@ dependencies = [
  "anyhow",
  "clap",
  "serde_json",
+ "sha2",
  "wasmtime",
  "wasmtime-wasi",
  "wasmtime-wasi-http",

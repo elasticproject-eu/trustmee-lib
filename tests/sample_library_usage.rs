@@ -29,7 +29,7 @@ fn sample_library_usage_with_snp_json_evidence() -> Result<(), Box<dyn std::erro
         pccs_url: None,
     };
 
-    let result = verifier.verify_paths(component_path, evidence_path, &options)?;
+    let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
 
     assert_eq!(result["reported_tcb_snp"], 23);
     assert_eq!(result["reported_tcb_bootloader"], 10);
@@ -68,7 +68,7 @@ fn sample_library_usage_with_tdx_quote() -> Result<(), Box<dyn std::error::Error
         pccs_url: std::env::var("WASM_VERIFICATION_COMPONENT_PCCS_URL").ok(),
     };
 
-    let result = verifier.verify_paths(component_path, evidence_path, &options)?;
+    let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
 
     assert!(result.get("quote").is_some(), "quote claim must be present");
     assert!(
