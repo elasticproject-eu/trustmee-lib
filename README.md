@@ -27,6 +27,7 @@ Build your TDX and SNP Wasm components or use the availible ones at the followin
 
 - `test_data/tdx_verifier_component.wasm`
 - `test_data/snp_verifier_component.wasm`
+- `test_data/snp_verifier_host_crypto_component.wasm`
 
 ## Test with the sample evidence files
 
@@ -43,6 +44,13 @@ cargo run -p wasm-verification-component -- \
   --component test_data/snp_verifier_component.wasm \
   --evidence test_data/snp_evidence.json \
   --cache-dir .wasm-verification-component-snp-cache \
+  --compact
+
+# 3) SNP JSON evidence with host-side certificate verification
+cargo run -p wasm-verification-component -- \
+  --component test_data/snp_verifier_host_crypto_component.wasm \
+  --evidence test_data/snp_evidence.json \
+  --cache-dir .wasm-verification-component-snp-host-crypto-cache \
   --compact
 ```
 

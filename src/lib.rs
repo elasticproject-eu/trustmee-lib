@@ -9,6 +9,12 @@ use std::{
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 
+mod host_crypto;
+
+pub use host_crypto::{
+    verify_snp_crypto_host, HostProcessorGeneration, HostVekKind, HostVerifiedVekMeta,
+};
+
 wasmtime::component::bindgen!({
     path: "wit",
     world: "verifier",
@@ -248,6 +254,8 @@ fn create_preloaded_bindings(
     component: &Component,
 ) -> Result<VerifierPre<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
+    trustee::verifier::snp_host_crypto_interface::add_to_linker(&mut linker, |state| state)
+        .context("link SNP host crypto interface")?;
     wasmtime_wasi::add_to_linker_sync(&mut linker).context("link wasi")?;
     wasmtime_wasi_http::add_only_http_to_linker_sync(&mut linker).context("link wasi-http")?;
 
@@ -339,6 +347,73 @@ impl wasmtime_wasi_http::WasiHttpView for HostState {
     }
 }
 
+impl trustee::verifier::snp_host_crypto_interface::Host for HostState {
+    fn verify_snp_crypto(
+        &mut self,
+        evidence: Vec<u8>,
+        processor: trustee::verifier::snp_host_crypto_interface::ProcessorGeneration,
+        vendor_ark_der: Vec<u8>,
+        vendor_ask_der: Vec<u8>,
+        vendor_asvk_der: Vec<u8>,
+        fetched_vcek_der: trustee::verifier::snp_host_crypto_interface::OptionalBytes,
+    ) -> std::result::Result<trustee::verifier::snp_host_crypto_interface::VerifiedVekMeta, String>
+    {
+        let processor = match processor {
+            trustee::verifier::snp_host_crypto_interface::ProcessorGeneration::Milan => {
+                HostProcessorGeneration::Milan
+            }
+            trustee::verifier::snp_host_crypto_interface::ProcessorGeneration::Genoa => {
+                HostProcessorGeneration::Genoa
+            }
+            trustee::verifier::snp_host_crypto_interface::ProcessorGeneration::Turin => {
+                HostProcessorGeneration::Turin
+            }
+        };
+
+        let fetched_vcek_der = match fetched_vcek_der {
+            trustee::verifier::snp_host_crypto_interface::OptionalBytes::Value(bytes) => {
+                Some(bytes)
+            }
+            trustee::verifier::snp_host_crypto_interface::OptionalBytes::NotProvided => None,
+        };
+
+        verify_snp_crypto_host(
+            &evidence,
+            processor,
+            &vendor_ark_der,
+            &vendor_ask_der,
+            &vendor_asvk_der,
+            fetched_vcek_der.as_deref(),
+        )
+        .map(
+            |meta| trustee::verifier::snp_host_crypto_interface::VerifiedVekMeta {
+                vek_kind: match meta.vek_kind {
+                    HostVekKind::Vcek => {
+                        trustee::verifier::snp_host_crypto_interface::VekKind::Vcek
+                    }
+                    HostVekKind::Vlek => {
+                        trustee::verifier::snp_host_crypto_interface::VekKind::Vlek
+                    }
+                },
+                hw_id: match meta.hw_id {
+                    Some(bytes) => {
+                        trustee::verifier::snp_host_crypto_interface::OptionalBytes::Value(bytes)
+                    }
+                    None => {
+                        trustee::verifier::snp_host_crypto_interface::OptionalBytes::NotProvided
+                    }
+                },
+                bootloader_spl: meta.bootloader_spl,
+                tee_spl: meta.tee_spl,
+                snp_spl: meta.snp_spl,
+                microcode_spl: meta.microcode_spl,
+                fmc_spl: meta.fmc_spl,
+            },
+        )
+        .map_err(|err| format!("{err:#}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_compile_cache_dir, WasmVerificationComponent};
@@ -369,5 +444,18 @@ mod tests {
             .expect("load component second time");
 
         assert!(Arc::ptr_eq(&first.inner, &second.inner));
+    }
+
+    #[test]
+    fn test_load_component_accepts_snp_host_crypto_component() {
+        let verifier = WasmVerificationComponent::new().expect("create verifier");
+        let component_path =
+            project_root().join("test_data/snp_verifier_host_crypto_component.wasm");
+        let component_bytes = std::fs::read(&component_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", component_path.display()));
+
+        verifier
+            .load_component(&component_bytes)
+            .expect("load host crypto SNP component");
     }
 }

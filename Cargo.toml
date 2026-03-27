@@ -7,9 +7,27 @@ license = "Apache-2.0"
 
 [dependencies]
 anyhow = "1.0"
+asn1-rs = "0.7.1"
+base64 = "0.22.1"
 clap = { version = "4", features = ["derive"] }
+hex = "0.4.3"
+openssl = "0.10.75"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sev = { git = "https://github.com/virtee/sev", rev = "d487809188c3c92e397bc92e2cb2a85eb982c980", default-features = false, features = ["openssl", "snp", "serde"] }
 sha2 = "0.10"
+strum = { version = "0.27", features = ["derive"] }
+tracing = "0.1.43"
 wasmtime = { version = "25.0.3", features = ["component-model"] }
 wasmtime-wasi = { version = "25.0.3" }
 wasmtime-wasi-http = { version = "25.0.3" }
+x509-parser = "0.18.0"
+
+[[bin]]
+name = "snp-native-perf-eval"
+path = "perf-eval/snp_native_perf.rs"
+
+[[bin]]
+name = "snp-perf-eval"
+path = "perf-eval/snp_perf.rs"

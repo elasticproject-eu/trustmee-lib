@@ -1,0 +1,17 @@
+mode: snp-native
+evidence: test_data/snp_evidence.json
+iterations: 20
+warmup: 3
+prime_end_to_end_ms: 4.961
+verify_bytes_avg_ms: 1.189
+verify_bytes_min_ms: 1.050
+verify_bytes_max_ms: 1.470
+cached_end_to_end_avg_ms: 1.093
+cached_end_to_end_min_ms: 1.048
+cached_end_to_end_max_ms: 1.205
+reported_tcb_snp: 23
+measurement: "amUZ11fmjC6TnJ27vBgoSY6N410nZt0F8aLMpQWdDPSuYqNtdcg3l03VCzFVBuc+"
+note: prime_end_to_end_ms is an untimed cache-priming run before measurements
+note: verify_bytes_* reuses the same NativeSnpVerifier instance, so it isolates verification after any on-disk cache is already populated
+note: cached_end_to_end_* creates a fresh NativeSnpVerifier each iteration, so no in-memory verifier state is reused
+note: if evidence omits cert_chain, on-disk VCEK cache entries under the configured cache directory are reused

@@ -1,0 +1,26 @@
+mode: snp
+component: test_data/snp_verifier_component.wasm
+evidence: test_data/snp_evidence.json
+iterations: 20
+warmup: 3
+prime_end_to_end_ms: 44.135
+load_component_avg_ms: 26.330
+load_component_min_ms: 25.412
+load_component_max_ms: 27.524
+verify_loaded_component_avg_ms: 6.748
+verify_loaded_component_min_ms: 6.531
+verify_loaded_component_max_ms: 7.371
+memory_cached_end_to_end_avg_ms: 9.525
+memory_cached_end_to_end_min_ms: 8.691
+memory_cached_end_to_end_max_ms: 12.059
+cached_end_to_end_avg_ms: 34.286
+cached_end_to_end_min_ms: 32.360
+cached_end_to_end_max_ms: 36.110
+reported_tcb_snp: 23
+measurement: "amUZ11fmjC6TnJ27vBgoSY6N410nZt0F8aLMpQWdDPSuYqNtdcg3l03VCzFVBuc+"
+note: prime_end_to_end_ms is an untimed cache-priming run before measurements
+note: load_component_* uses a fresh WasmVerificationComponent each iteration, so it measures cached load without reusing the in-memory loaded component
+note: verify_loaded_component_* reuses the same WasmVerificationComponent and loaded component, so it isolates verification after the component is already in memory
+note: memory_cached_end_to_end_* reuses the same WasmVerificationComponent and calls load_component() each iteration, so the loaded component cache is served from memory
+note: cached_end_to_end_* creates a fresh WasmVerificationComponent each iteration, so the component is not reused from in-memory caches
+note: the Wasmtime compile cache on disk is still reused when present

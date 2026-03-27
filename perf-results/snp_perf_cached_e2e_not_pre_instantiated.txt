@@ -1,0 +1,22 @@
+mode: snp
+component: test_data/snp_verifier_component.wasm
+evidence: test_data/snp_evidence.json
+iterations: 20
+warmup: 3
+prime_end_to_end_ms: 44.951
+load_component_avg_ms: 26.660
+load_component_min_ms: 25.691
+load_component_max_ms: 28.341
+verify_loaded_component_avg_ms: 6.811
+verify_loaded_component_min_ms: 6.623
+verify_loaded_component_max_ms: 7.364
+cached_end_to_end_avg_ms: 33.696
+cached_end_to_end_min_ms: 32.755
+cached_end_to_end_max_ms: 35.074
+reported_tcb_snp: 23
+measurement: "amUZ11fmjC6TnJ27vBgoSY6N410nZt0F8aLMpQWdDPSuYqNtdcg3l03VCzFVBuc+"
+note: prime_end_to_end_ms is an untimed cache-priming run before measurements
+note: load_component_* uses a fresh WasmVerificationComponent each iteration, so it measures cached load without reusing the in-memory loaded component
+note: verify_loaded_component_* reuses the same WasmVerificationComponent and loaded component, so it isolates verification after the component is already in memory
+note: cached_end_to_end_* creates a fresh WasmVerificationComponent each iteration, so the component is not reused from in-memory caches
+note: the Wasmtime compile cache on disk is still reused when present
