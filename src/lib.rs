@@ -6,8 +6,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
-use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
+use wasmtime_wasi::WasiCtxView;
 
 mod host_crypto;
 
@@ -57,9 +58,9 @@ impl WasmVerificationComponent {
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
-        config
-            .cache_config_load(ensure_default_compile_cache_config()?)
+        let cache = wasmtime::Cache::from_file(Some(&ensure_default_compile_cache_config()?))
             .context("load wasmtime compiled component cache configuration")?;
+        config.cache(Some(cache));
 
         let engine = Engine::new(&config).context("create wasmtime engine")?;
         Ok(Self {
@@ -237,11 +238,15 @@ fn ensure_default_compile_cache_config() -> Result<PathBuf> {
         .with_context(|| format!("create {}", cache_dir.display()))?;
 
     let config_path = default_compile_cache_config_path()?;
-    if !config_path.exists() {
-        let config_contents = format!(
-            "[cache]\nenabled = true\ndirectory = \"{}\"\n",
-            cache_dir.display()
-        );
+    let config_contents = format!("[cache]\ndirectory = \"{}\"\n", cache_dir.display());
+
+    let needs_write = match std::fs::read_to_string(&config_path) {
+        Ok(existing) => existing != config_contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(err).with_context(|| format!("read {}", config_path.display())),
+    };
+
+    if needs_write {
         std::fs::write(&config_path, config_contents)
             .with_context(|| format!("write {}", config_path.display()))?;
     }
@@ -254,9 +259,12 @@ fn create_preloaded_bindings(
     component: &Component,
 ) -> Result<VerifierPre<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
-    trustee::verifier::snp_host_crypto_interface::add_to_linker(&mut linker, |state| state)
-        .context("link SNP host crypto interface")?;
-    wasmtime_wasi::add_to_linker_sync(&mut linker).context("link wasi")?;
+    trustee::verifier::snp_host_crypto_interface::add_to_linker::<_, HasSelf<_>>(
+        &mut linker,
+        |state| state,
+    )
+    .context("link SNP host crypto interface")?;
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).context("link wasi")?;
     wasmtime_wasi_http::add_only_http_to_linker_sync(&mut linker).context("link wasi-http")?;
 
     let instance_pre = linker
@@ -328,12 +336,11 @@ impl HostState {
 }
 
 impl wasmtime_wasi::WasiView for HostState {
-    fn table(&mut self) -> &mut ResourceTable {
-        &mut self.table
-    }
-
-    fn ctx(&mut self) -> &mut wasmtime_wasi::WasiCtx {
-        &mut self.wasi
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
 }
 
