@@ -66,6 +66,7 @@ fn main() -> Result<()> {
     let options = VerifyOptions {
         cache_dir: args.cache_dir.clone(),
         pccs_url: None,
+        component_repository_hint: None,
     };
 
     let prime_start = Instant::now();

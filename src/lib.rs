@@ -1,19 +1,25 @@
-use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
+use trustmee_input::{ComponentVerifierInput, ParsedCmwInput};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::WasiCtxView;
 
 mod host_crypto;
+mod trustmee_input;
 
 pub use host_crypto::{
     verify_snp_crypto_host, HostProcessorGeneration, HostVekKind, HostVerifiedVekMeta,
+};
+pub use trustmee_input::{
+    DEFAULT_COMPONENT_OCI_BASE, SNP_COLLATERAL_MEDIA_TYPE, TRUSTMEE_COLLECTION_TYPE,
+    TRUSTMEE_EAT_PROFILE,
 };
 
 wasmtime::component::bindgen!({
@@ -24,11 +30,15 @@ wasmtime::component::bindgen!({
 const DEFAULT_CACHE_DIR: &str = ".wasm-verification-component-cache";
 const DEFAULT_COMPILED_COMPONENT_CACHE_SUBDIR: &str = "wasmtime-compiled-components";
 const DEFAULT_COMPILED_COMPONENT_CACHE_CONFIG: &str = "wasmtime-cache-config.toml";
+const CLAIMS_TYPE_CLAIM: &str = "claims_type";
+const TRUSTMEE_CLAIMS_KEY: &str = "claims";
+const VERIFIER_COMPONENT_SHA256_CLAIM: &str = "verifier_component_sha256";
 
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
     pub cache_dir: PathBuf,
     pub pccs_url: Option<String>,
+    pub component_repository_hint: Option<String>,
 }
 
 impl Default for VerifyOptions {
@@ -36,6 +46,7 @@ impl Default for VerifyOptions {
         Self {
             cache_dir: default_cache_dir(),
             pccs_url: None,
+            component_repository_hint: None,
         }
     }
 }
@@ -52,6 +63,7 @@ pub struct LoadedWasmComponent {
 
 struct LoadedWasmComponentInner {
     pre: VerifierPre<HostState>,
+    component_hash: [u8; 32],
 }
 
 impl WasmVerificationComponent {
@@ -93,17 +105,100 @@ impl WasmVerificationComponent {
         )
     }
 
+    pub fn verify_cmw_bytes(
+        &self,
+        cmw_bytes: &[u8],
+        expected_report_data: Option<&[u8]>,
+        expected_init_data_hash: Option<&[u8]>,
+        options: &VerifyOptions,
+    ) -> Result<Value> {
+        let ParsedCmwInput {
+            component_id,
+            stapled_component_records,
+            verifier_input,
+        } = trustmee_input::parse_cmw_input(cmw_bytes).context("parse CMW input")?;
+
+        std::fs::create_dir_all(&options.cache_dir)
+            .with_context(|| format!("create {}", options.cache_dir.display()))?;
+
+        let component = match self.get_cached_component_for_component_id(&component_id)? {
+            Some(component) => {
+                if cache_trace_enabled() {
+                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY HIT for `{component_id}`");
+                }
+                component
+            }
+            None => {
+                if cache_trace_enabled() {
+                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY MISS for `{component_id}`");
+                }
+                let component_bytes = trustmee_input::resolve_component_bytes(
+                    &component_id,
+                    stapled_component_records,
+                    options,
+                )
+                .context("resolve verifier component")?;
+                self.load_component(&component_bytes)
+                    .context("load wasm verifier component from CMW input")?
+            }
+        };
+
+        let result = self.verify_loaded_component_input(
+            &component,
+            verifier_input,
+            expected_report_data,
+            expected_init_data_hash,
+            options,
+        )?;
+
+        transform_trustmee_claims(result)
+    }
+
+    pub fn verify_cmw_path(
+        &self,
+        cmw_path: impl AsRef<Path>,
+        expected_report_data: Option<&[u8]>,
+        expected_init_data_hash: Option<&[u8]>,
+        options: &VerifyOptions,
+    ) -> Result<Value> {
+        let cmw_path = cmw_path.as_ref();
+        let cmw_bytes =
+            std::fs::read(cmw_path).with_context(|| format!("read {}", cmw_path.display()))?;
+        self.verify_cmw_bytes(
+            &cmw_bytes,
+            expected_report_data,
+            expected_init_data_hash,
+            options,
+        )
+    }
+
     pub fn load_component(&self, component_bytes: &[u8]) -> Result<LoadedWasmComponent> {
         let component_hash = hash_component(component_bytes);
         if let Some(component) = self.get_cached_component(&component_hash)? {
+            if cache_trace_enabled() {
+                eprintln!(
+                    "WVC load_component: MEMORY HIT for component hash {:02x}{:02x}{:02x}{:02x}...",
+                    component_hash[0], component_hash[1], component_hash[2], component_hash[3]
+                );
+            }
             return Ok(component);
+        }
+
+        if cache_trace_enabled() {
+            eprintln!(
+                "WVC load_component: MEMORY MISS for component hash {:02x}{:02x}{:02x}{:02x}...",
+                component_hash[0], component_hash[1], component_hash[2], component_hash[3]
+            );
         }
 
         let component = Component::from_binary(&self.engine, component_bytes)
             .context("compile wasm verifier component")?;
         let pre = create_preloaded_bindings(&self.engine, &component)?;
         let loaded = LoadedWasmComponent {
-            inner: Arc::new(LoadedWasmComponentInner { pre }),
+            inner: Arc::new(LoadedWasmComponentInner {
+                pre,
+                component_hash,
+            }),
         };
 
         let mut cached_components = self
@@ -121,6 +216,40 @@ impl WasmVerificationComponent {
         &self,
         component: &LoadedWasmComponent,
         evidence_bytes: &[u8],
+        expected_report_data: Option<&[u8]>,
+        expected_init_data_hash: Option<&[u8]>,
+        options: &VerifyOptions,
+    ) -> Result<Value> {
+        self.verify_loaded_component_input(
+            component,
+            legacy_verifier_input(evidence_bytes),
+            expected_report_data,
+            expected_init_data_hash,
+            options,
+        )
+    }
+
+    pub fn verify_loaded_component_with_expected_data(
+        &self,
+        component: &LoadedWasmComponent,
+        evidence_bytes: &[u8],
+        expected_report_data: Option<&[u8]>,
+        expected_init_data_hash: Option<&[u8]>,
+        options: &VerifyOptions,
+    ) -> Result<Value> {
+        self.verify_loaded_component(
+            component,
+            evidence_bytes,
+            expected_report_data,
+            expected_init_data_hash,
+            options,
+        )
+    }
+
+    fn verify_loaded_component_input(
+        &self,
+        component: &LoadedWasmComponent,
+        verifier_input: ComponentVerifierInput,
         expected_report_data: Option<&[u8]>,
         expected_init_data_hash: Option<&[u8]>,
         options: &VerifyOptions,
@@ -155,14 +284,16 @@ impl WasmVerificationComponent {
             None => exports::trustee::verifier::verifier_interface::OptionalData::NotProvided,
         };
 
-        let evidence_bytes = add_pccs_url_to_evidence(evidence_bytes, options.pccs_url.as_deref())
-            .context("attach optional pccs_url to evidence")?;
+        let verifier_input =
+            add_pccs_url_to_verifier_input(verifier_input, options.pccs_url.as_deref())
+                .context("attach optional pccs_url to verifier input")?;
+        let verifier_input = to_wit_verifier_input(verifier_input);
 
         let out = verifier
             .call_evaluate(
                 &mut store,
                 verifier_resource,
-                &evidence_bytes,
+                &verifier_input,
                 &expected_report_data,
                 &expected_init_data_hash,
             )
@@ -174,7 +305,10 @@ impl WasmVerificationComponent {
             return Err(anyhow!("attestation verification failed: {err}"));
         }
 
-        Ok(value)
+        Ok(add_verifier_component_hash_claim(
+            value,
+            &component.inner.component_hash,
+        ))
     }
 
     pub fn verify_paths(
@@ -211,6 +345,15 @@ impl WasmVerificationComponent {
             .read()
             .map_err(|_| anyhow!("component cache lock poisoned"))?;
         Ok(cached_components.get(component_hash).cloned())
+    }
+
+    fn get_cached_component_for_component_id(
+        &self,
+        component_id: &str,
+    ) -> Result<Option<LoadedWasmComponent>> {
+        let component_hash = trustmee_input::component_hash_for_id(component_id)
+            .with_context(|| format!("decode component_id `{component_id}`"))?;
+        self.get_cached_component(&component_hash)
     }
 }
 
@@ -277,22 +420,130 @@ fn hash_component(component_bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(component_bytes).into()
 }
 
-fn add_pccs_url_to_evidence(evidence_bytes: &[u8], pccs_url: Option<&str>) -> Result<Vec<u8>> {
+fn add_verifier_component_hash_claim(mut value: Value, component_hash: &[u8; 32]) -> Value {
+    if let Some(claims) = value.as_object_mut() {
+        claims.insert(
+            VERIFIER_COMPONENT_SHA256_CLAIM.to_string(),
+            Value::String(hex::encode(component_hash)),
+        );
+    }
+
+    value
+}
+
+fn transform_trustmee_claims(input_claims: Value) -> Result<Value> {
+    let mut claims_map = input_claims
+        .as_object()
+        .cloned()
+        .ok_or_else(|| anyhow!("trustmee claims must be a JSON object"))?;
+
+    let init_data = claims_map.remove("init_data");
+    let report_data = claims_map.remove("report_data");
+    let claims_type = remove_required_string_claim(&mut claims_map, CLAIMS_TYPE_CLAIM)?;
+    let verifier_component_sha256 =
+        remove_required_string_claim(&mut claims_map, VERIFIER_COMPONENT_SHA256_CLAIM)?;
+
+    let mut trustmee_claims = Map::new();
+    if let Some(init_data) = init_data {
+        trustmee_claims.insert("init_data".to_string(), init_data);
+    }
+    if let Some(report_data) = report_data {
+        trustmee_claims.insert("report_data".to_string(), report_data);
+    }
+    trustmee_claims.insert(CLAIMS_TYPE_CLAIM.to_string(), Value::String(claims_type));
+    trustmee_claims.insert(TRUSTMEE_CLAIMS_KEY.to_string(), Value::Object(claims_map));
+    trustmee_claims.insert(
+        VERIFIER_COMPONENT_SHA256_CLAIM.to_string(),
+        Value::String(verifier_component_sha256),
+    );
+
+    Ok(Value::Object(trustmee_claims))
+}
+
+fn remove_required_string_claim(
+    claims_map: &mut Map<String, Value>,
+    claim_name: &str,
+) -> Result<String> {
+    match claims_map.remove(claim_name) {
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => bail!("trustmee claim `{claim_name}` must be a string"),
+        None => bail!("trustmee claims must include `{claim_name}`"),
+    }
+}
+
+fn cache_trace_enabled() -> bool {
+    std::env::var("TRUSTMEE_CACHE_TRACE")
+        .map(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn add_pccs_url_to_verifier_input(
+    mut verifier_input: ComponentVerifierInput,
+    pccs_url: Option<&str>,
+) -> Result<ComponentVerifierInput> {
     let Some(pccs_url) = pccs_url else {
-        return Ok(evidence_bytes.to_vec());
+        return Ok(verifier_input);
     };
 
-    let mut value: Value = serde_json::from_slice(evidence_bytes)
-        .context("evidence must be valid JSON when `pccs_url` is provided")?;
+    let mut value: Value = match serde_json::from_slice(&verifier_input.evidence) {
+        Ok(value) => value,
+        Err(_) => return Ok(verifier_input),
+    };
 
     match value {
         Value::Object(ref mut map) => {
             map.insert("pccs_url".to_string(), Value::String(pccs_url.to_string()));
-            serde_json::to_vec(&value).context("serialize evidence with pccs_url")
+            verifier_input.evidence =
+                serde_json::to_vec(&value).context("serialize evidence with pccs_url")?;
+            Ok(verifier_input)
         }
-        _ => Err(anyhow!(
-            "evidence must be a JSON object when `pccs_url` is provided"
-        )),
+        _ => Ok(verifier_input),
+    }
+}
+
+fn legacy_verifier_input(evidence_bytes: &[u8]) -> ComponentVerifierInput {
+    ComponentVerifierInput {
+        evidence: evidence_bytes.to_vec(),
+        evidence_media_type: infer_legacy_evidence_media_type(evidence_bytes).to_string(),
+        endorsements: Vec::new(),
+    }
+}
+
+fn infer_legacy_evidence_media_type(evidence_bytes: &[u8]) -> &'static str {
+    if evidence_bytes
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .map(|byte| byte == b'{' || byte == b'[')
+        .unwrap_or(false)
+    {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn to_wit_verifier_input(
+    verifier_input: ComponentVerifierInput,
+) -> exports::trustee::verifier::verifier_interface::VerifierInput {
+    let endorsements = verifier_input
+        .endorsements
+        .into_iter()
+        .map(
+            |endorsement| exports::trustee::verifier::verifier_interface::Endorsement {
+                label: endorsement.label,
+                media_type: endorsement.media_type,
+                payload: endorsement.payload,
+            },
+        )
+        .collect();
+
+    exports::trustee::verifier::verifier_interface::VerifierInput {
+        evidence: verifier_input.evidence,
+        evidence_media_type: verifier_input.evidence_media_type,
+        endorsements,
     }
 }
 
@@ -310,6 +561,10 @@ pub fn verify_evidence(
         expected_init_data_hash,
         &VerifyOptions::default(),
     )
+}
+
+pub fn component_id_for_component_bytes(component_bytes: &[u8]) -> String {
+    trustmee_input::component_id_for_bytes(component_bytes)
 }
 
 struct HostState {
@@ -423,7 +678,8 @@ impl trustee::verifier::snp_host_crypto_interface::Host for HostState {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_compile_cache_dir, WasmVerificationComponent};
+    use super::{default_compile_cache_dir, transform_trustmee_claims, WasmVerificationComponent};
+    use serde_json::json;
     use std::{path::PathBuf, sync::Arc};
 
     fn project_root() -> PathBuf {
@@ -464,5 +720,46 @@ mod tests {
         verifier
             .load_component(&component_bytes)
             .expect("load host crypto SNP component");
+    }
+
+    #[test]
+    fn test_transform_trustmee_claims() {
+        let transformed = transform_trustmee_claims(json!({
+            "claims_type": "snp",
+            "report_data": "abcdef",
+            "init_data": "fedcba",
+            "measurement": "012345",
+            "reported_tcb_snp": 23,
+            "verifier_component_sha256": "deadbeef"
+        }))
+        .expect("transform trustmee claims");
+
+        assert_eq!(
+            transformed,
+            json!({
+                "report_data": "abcdef",
+                "init_data": "fedcba",
+                "claims_type": "snp",
+                "claims": {
+                    "measurement": "012345",
+                    "reported_tcb_snp": 23
+                },
+                "verifier_component_sha256": "deadbeef"
+            })
+        );
+    }
+
+    #[test]
+    fn test_transform_trustmee_claims_requires_claims_type() {
+        let err = transform_trustmee_claims(json!({
+            "measurement": "012345",
+            "verifier_component_sha256": "deadbeef"
+        }))
+        .expect_err("claims_type should be required");
+
+        assert!(
+            format!("{err:#}").contains("claims_type"),
+            "unexpected error: {err:#}"
+        );
     }
 }
