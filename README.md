@@ -1,41 +1,38 @@
-# wasm-verification-component
+# TrustMee Verification Library
 
-TrustMee attestation verifier host for Wasm verifier components.
+`wasm-verification-component` is the TrustMee verifier host for Wasm verification components. It reads a TrustMee CMW input, extracts the TrustMee-profile EAT evidence, loads a stapled verification component when present, or resolves the matching component from an OCI repository and caches Wasm verification components locally.
 
 Normative format documents:
 - `TRUSTMEE_EAT_PROFILE.md`
 - `TRUSTMEE_CMW_COLLECTION_TYPE.md`
 
-The primary input is now a CMW Collection that contains:
+## Related projects
+
+- [TrustMee mainline](https://github.com/elasticproject-eu/trustmee/tree/mainline) is a modified Trustee implementation that integrates TrustMee as a verifier driver and uses this repository as its verification library.
+- [wasm-verification-components](https://github.com/elasticproject-eu/wasm-verification-components) contains the Wasm verification components that this verifier host can execute.
+
+## Input model
+
+The primary input is a CMW Collection that contains:
 - exactly one TrustMee-profile EAT Evidence item
-- zero or more Endorsements
-- optionally a stapled Wasm verifier component as an Endorsement
+- zero or more endorsements
+- optionally a stapled Wasm verification component as an endorsement
 
 The TrustMee EAT payload carries:
 - `component_id`
 - `evidence`
 - `evidence_type`
 
-If the matching Wasm verifier is not stapled into the CMW, the host resolves it from:
+If the matching Wasm verification component is not stapled into the CMW, the host resolves it from:
 - default OCI base: `oci://registry.example.com/trustmee/verifier-components`
 - optional override: `--component-repository-hint`
-
-Legacy `--component` + `--evidence` usage is still supported as a compatibility path.
 
 ## CLI usage
 
 ```bash
-# CMW-first path
 cargo run -p wasm-verification-component -- \
   --input <path-to-cmw-file> \
   --component-repository-hint <oci-base> \
-  --cache-dir <cache-dir> \
-  --compact
-
-# Legacy compatibility path
-cargo run -p wasm-verification-component -- \
-  --component <path-to-component.wasm> \
-  --evidence <path-to-evidence-file> \
   --cache-dir <cache-dir> \
   --compact
 ```
@@ -76,52 +73,21 @@ The inner JSON EAT payload uses:
 }
 ```
 
-CBOR CMW input is accepted too. The integration tests generate both JSON and CBOR variants.
+CBOR CMW input is accepted too. The integration tests cover both JSON and CBOR variants.
 
-## Build verifier components
+## Sample artifacts
 
-Build your TDX and SNP Wasm components or use the sample artifacts at:
+The `test_data/` directory includes sample verification components and evidence files for local testing:
 
 - `test_data/tdx_verifier_component.wasm`
 - `test_data/snp_verifier_component.wasm`
 - `test_data/snp_verifier_host_crypto_component.wasm`
-
-The checked-in sample Wasm artifacts are refreshed from:
-- `wasm-verification-components/target/wasm32-wasip2/release/tdx_verifier_component.wasm`
-- `wasm-verification-components/target/wasm32-wasip2/release/snp_verifier_component.wasm`
-- `wasm-verification-components/target/wasm32-wasip2/release/snp_verifier_host_crypto_component.wasm`
-
-## Test the sample inputs
-
-```bash
-# 1) Legacy TDX quote path (needs Intel PCS connectivity or warm cache)
-cargo run -p wasm-verification-component -- \
-  --component test_data/tdx_verifier_component.wasm \
-  --evidence test_data/tdx_quote.bin \
-  --cache-dir .wasm-verification-component-tdx-cache \
-  --compact
-
-# 2) Legacy SNP JSON path
-cargo run -p wasm-verification-component -- \
-  --component test_data/snp_verifier_component.wasm \
-  --evidence test_data/snp_evidence.json \
-  --cache-dir .wasm-verification-component-snp-cache \
-  --compact
-
-# 3) Legacy SNP JSON path with host-side certificate verification
-cargo run -p wasm-verification-component -- \
-  --component test_data/snp_verifier_host_crypto_component.wasm \
-  --evidence test_data/snp_evidence.json \
-  --cache-dir .wasm-verification-component-snp-host-crypto-cache \
-  --compact
-```
+- `test_data/tdx_quote.bin`
+- `test_data/snp_evidence.json`
 
 ## Tests
 
 ```bash
-# Legacy sample usage
 cargo test -p wasm-verification-component --test sample_library_usage -- --nocapture
-
-# CMW/EAT integration coverage
 cargo test -p wasm-verification-component --test cmw_input -- --nocapture
 ```
