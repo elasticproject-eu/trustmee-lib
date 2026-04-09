@@ -5,10 +5,23 @@ use ::cmw::{
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ciborium::value::{Integer, Value as CborValue};
-use serde::Deserialize;
+use futures_util::TryStreamExt;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, io::ErrorKind, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    future::Future,
+    io::ErrorKind,
+    path::PathBuf,
+};
+use wasm_pkg_client::{
+    oci::{client::ClientProtocol as WasmPkgClientProtocol, OciRegistryConfig},
+    Client as WasmPkgClient, Config as WasmPkgConfig, CustomConfig as WasmPkgCustomConfig,
+    PackageRef as WasmPkgPackageRef, Registry as WasmPkgRegistry,
+    RegistryMapping as WasmPkgRegistryMapping, RegistryMetadata as WasmPkgRegistryMetadata,
+    Version as WasmPkgVersion,
+};
 
 pub const TRUSTMEE_COLLECTION_TYPE: &str = "https://trustmee.invalid/cmw/verification-input";
 pub const TRUSTMEE_EAT_PROFILE: &str = "https://trustmee.invalid/eat/component-evidence";
@@ -95,31 +108,23 @@ enum RecordRole {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OciScheme {
-    File,
+enum ComponentRepositoryProtocol {
     Http,
     Https,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OciReference {
-    scheme: OciScheme,
-    registry: String,
-    repository: String,
-    reference: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OciDescriptor {
-    digest: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OciManifest {
-    #[serde(default)]
-    layers: Vec<OciDescriptor>,
-    #[serde(default)]
-    blobs: Vec<OciDescriptor>,
+enum ComponentRepository {
+    Local {
+        root: PathBuf,
+        package: WasmPkgPackageRef,
+    },
+    Remote {
+        registry: WasmPkgRegistry,
+        package: WasmPkgPackageRef,
+        namespace_prefix: Option<String>,
+        protocol: ComponentRepositoryProtocol,
+    },
 }
 
 pub(crate) fn parse_cmw_input(bytes: &[u8]) -> Result<ParsedCmwInput> {
@@ -181,13 +186,6 @@ pub(crate) fn component_hash_for_id(component_id: &str) -> Result<[u8; 32]> {
     let mut component_hash = [0u8; 32];
     hex::decode_to_slice(digest, &mut component_hash).context("decode component_id digest")?;
     Ok(component_hash)
-}
-
-pub(crate) fn component_reference_for_id(component_id: &str, hint: Option<&str>) -> String {
-    let base = hint
-        .unwrap_or(DEFAULT_COMPONENT_OCI_BASE)
-        .trim_end_matches('/');
-    format!("{base}:{component_id}")
 }
 
 fn parse_cmw_collection(bytes: &[u8]) -> Result<CmwCollection> {
@@ -681,74 +679,13 @@ fn cache_component_bytes(component_id: &str, bytes: &[u8], options: &VerifyOptio
 }
 
 fn fetch_component_from_oci(component_id: &str, hint: Option<&str>) -> Result<Vec<u8>> {
-    let reference = component_reference_for_id(component_id, hint);
-    let parsed = parse_oci_reference(&reference)?;
-    let client = reqwest::blocking::Client::builder()
-        .build()
-        .context("create OCI HTTP client")?;
-
-    let manifest_bytes = match parsed.scheme {
-        OciScheme::File => {
-            let manifest_path = format!("{}/manifests/{}", parsed.repository, parsed.reference);
-            fs::read(&manifest_path)
-                .with_context(|| format!("read OCI manifest `{manifest_path}`"))?
-        }
-        _ => {
-            let manifest_url = format!(
-                "{}://{}/v2/{}/manifests/{}",
-                parsed.scheme.as_str(),
-                parsed.registry,
-                parsed.repository,
-                parsed.reference
-            );
-            client
-                .get(&manifest_url)
-                .header(
-                    reqwest::header::ACCEPT,
-                    "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.artifact.manifest.v1+json, application/json",
-                )
-                .send()
-                .with_context(|| format!("request OCI manifest `{manifest_url}`"))?
-                .error_for_status()
-                .with_context(|| format!("fetch OCI manifest `{manifest_url}`"))?
-                .bytes()
-                .with_context(|| format!("read OCI manifest `{manifest_url}`"))?
-                .to_vec()
-        }
-    };
-    let manifest: OciManifest =
-        serde_json::from_slice(manifest_bytes.as_ref()).context("parse OCI manifest")?;
-
-    let descriptor = manifest
-        .layers
-        .first()
-        .or_else(|| manifest.blobs.first())
-        .ok_or_else(|| anyhow!("OCI manifest `{reference}` does not contain a blob descriptor"))?;
-
-    let bytes = match parsed.scheme {
-        OciScheme::File => {
-            let blob_path = format!("{}/blobs/{}", parsed.repository, descriptor.digest);
-            fs::read(&blob_path).with_context(|| format!("read OCI blob `{blob_path}`"))?
-        }
-        _ => {
-            let blob_url = format!(
-                "{}://{}/v2/{}/blobs/{}",
-                parsed.scheme.as_str(),
-                parsed.registry,
-                parsed.repository,
-                descriptor.digest
-            );
-            client
-                .get(&blob_url)
-                .send()
-                .with_context(|| format!("request OCI blob `{blob_url}`"))?
-                .error_for_status()
-                .with_context(|| format!("fetch OCI blob `{blob_url}`"))?
-                .bytes()
-                .with_context(|| format!("read OCI blob `{blob_url}`"))?
-                .to_vec()
-        }
-    };
+    let base = hint.unwrap_or(DEFAULT_COMPONENT_OCI_BASE);
+    let repository = parse_component_repository_base(base)
+        .with_context(|| format!("parse OCI component repository base `{base}`"))?;
+    let version = component_version_for_id(component_id)
+        .with_context(|| format!("derive package version for `{component_id}`"))?;
+    let bytes = run_async_result(fetch_component_bytes_via_wasm_pkg(repository, version))
+        .context("fetch OCI component via wasm_pkg_client")?;
 
     let fetched_component_id = component_id_for_bytes(&bytes);
     if fetched_component_id != component_id {
@@ -760,61 +697,228 @@ fn fetch_component_from_oci(component_id: &str, hint: Option<&str>) -> Result<Ve
     Ok(bytes)
 }
 
-fn parse_oci_reference(reference: &str) -> Result<OciReference> {
-    let (scheme, rest) = if let Some(rest) = reference.strip_prefix("file://") {
-        (OciScheme::File, rest)
-    } else if let Some(rest) = reference.strip_prefix("oci+file://") {
-        (OciScheme::File, rest)
-    } else if let Some(rest) = reference.strip_prefix("oci://") {
-        (OciScheme::Https, rest)
-    } else if let Some(rest) = reference.strip_prefix("oci+http://") {
-        (OciScheme::Http, rest)
-    } else if let Some(rest) = reference.strip_prefix("http://") {
-        (OciScheme::Http, rest)
-    } else if let Some(rest) = reference.strip_prefix("https://") {
-        (OciScheme::Https, rest)
+fn component_version_for_id(component_id: &str) -> Result<WasmPkgVersion> {
+    validate_component_id(component_id)?;
+    let digest = component_id
+        .strip_prefix(COMPONENT_ID_PREFIX)
+        .ok_or_else(|| anyhow!("component_id must start with `{COMPONENT_ID_PREFIX}`"))?;
+    let version = format!("0.0.0-component.sha{digest}");
+    version
+        .parse()
+        .with_context(|| format!("parse mapped package version `{version}`"))
+}
+
+fn parse_component_repository_base(base: &str) -> Result<ComponentRepository> {
+    if let Some(rest) = base.strip_prefix("file://") {
+        return parse_local_component_repository(rest);
+    }
+    if let Some(rest) = base.strip_prefix("oci+file://") {
+        return parse_local_component_repository(rest);
+    }
+    if let Some(rest) = base.strip_prefix("oci+http://") {
+        return parse_remote_component_repository(rest, ComponentRepositoryProtocol::Http);
+    }
+    if let Some(rest) = base.strip_prefix("http://") {
+        return parse_remote_component_repository(rest, ComponentRepositoryProtocol::Http);
+    }
+    if let Some(rest) = base.strip_prefix("oci+https://") {
+        return parse_remote_component_repository(rest, ComponentRepositoryProtocol::Https);
+    }
+    if let Some(rest) = base.strip_prefix("https://") {
+        return parse_remote_component_repository(rest, ComponentRepositoryProtocol::Https);
+    }
+    if let Some(rest) = base.strip_prefix("oci://") {
+        return parse_remote_component_repository(rest, ComponentRepositoryProtocol::Https);
+    }
+
+    bail!("OCI repository base must start with `oci://`, `https://`, `http://`, or `file://`");
+}
+
+fn parse_local_component_repository(rest: &str) -> Result<ComponentRepository> {
+    let repository_path = rest.trim_end_matches('/');
+    if repository_path.is_empty() {
+        bail!("file OCI repository base must include a path");
+    }
+    if !repository_path.starts_with('/') {
+        bail!("file OCI repository base must use an absolute path");
+    }
+
+    let mut path = PathBuf::from(repository_path);
+    let package_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("file OCI repository base must include a package path"))?
+        .to_string();
+    path.pop();
+    let package_namespace = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| anyhow!("file OCI repository base must include a namespace and package"))?
+        .to_string();
+    path.pop();
+
+    Ok(ComponentRepository::Local {
+        root: path,
+        package: make_component_package_ref(&package_namespace, &package_name)?,
+    })
+}
+
+fn parse_remote_component_repository(
+    rest: &str,
+    protocol: ComponentRepositoryProtocol,
+) -> Result<ComponentRepository> {
+    let rest = rest.trim_end_matches('/');
+    let (registry, path) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("OCI repository base must include a registry and package path"))?;
+    let path_segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if path_segments.len() < 2 {
+        bail!("OCI repository base must include at least `<namespace>/<package>`");
+    }
+
+    let package_namespace = path_segments[path_segments.len() - 2];
+    let package_name = path_segments[path_segments.len() - 1];
+    let namespace_prefix = if path_segments.len() > 2 {
+        Some(format!(
+            "{}/",
+            path_segments[..path_segments.len() - 2].join("/")
+        ))
     } else {
-        bail!("OCI reference must start with `oci://` or `oci+http://`");
+        None
     };
 
-    if scheme == OciScheme::File {
-        let tag_index = rest
-            .rfind(':')
-            .ok_or_else(|| anyhow!("file OCI reference must include a tag"))?;
-        let repository = &rest[..tag_index];
-        let reference = &rest[tag_index + 1..];
-        if repository.is_empty() || reference.is_empty() {
-            bail!("file OCI reference must include a repository path and tag");
-        }
-
-        return Ok(OciReference {
-            scheme,
-            registry: String::new(),
-            repository: repository.to_string(),
-            reference: reference.to_string(),
-        });
-    }
-
-    let (registry, remainder) = rest
-        .split_once('/')
-        .ok_or_else(|| anyhow!("OCI reference must include a registry and repository path"))?;
-    let last_slash = remainder.rfind('/').unwrap_or(0);
-    let tag_index = remainder[last_slash..]
-        .rfind(':')
-        .map(|offset| last_slash + offset)
-        .ok_or_else(|| anyhow!("OCI reference must include a tag or reference suffix"))?;
-    let repository = &remainder[..tag_index];
-    let reference = &remainder[tag_index + 1..];
-    if repository.is_empty() || reference.is_empty() {
-        bail!("OCI reference must include a repository and tag");
-    }
-
-    Ok(OciReference {
-        scheme,
-        registry: registry.to_string(),
-        repository: repository.to_string(),
-        reference: reference.to_string(),
+    Ok(ComponentRepository::Remote {
+        registry: registry
+            .parse()
+            .with_context(|| format!("parse OCI registry `{registry}`"))?,
+        package: make_component_package_ref(package_namespace, package_name)?,
+        namespace_prefix,
+        protocol,
     })
+}
+
+fn make_component_package_ref(namespace: &str, name: &str) -> Result<WasmPkgPackageRef> {
+    Ok(WasmPkgPackageRef::new(
+        namespace
+            .parse()
+            .with_context(|| format!("parse package namespace `{namespace}`"))?,
+        name.parse()
+            .with_context(|| format!("parse package name `{name}`"))?,
+    ))
+}
+
+async fn fetch_component_bytes_via_wasm_pkg(
+    repository: ComponentRepository,
+    version: WasmPkgVersion,
+) -> Result<Vec<u8>> {
+    let (client, package) = build_wasm_pkg_client(repository)?;
+    let release = client
+        .get_release(&package, &version)
+        .await
+        .with_context(|| format!("resolve release `{package}@{version}`"))?;
+    let mut stream = client
+        .stream_content(&package, &release)
+        .await
+        .with_context(|| format!("open content stream for `{package}@{version}`"))?;
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .with_context(|| format!("read content stream for `{package}@{version}`"))?
+    {
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok(bytes)
+}
+
+fn build_wasm_pkg_client(
+    repository: ComponentRepository,
+) -> Result<(WasmPkgClient, WasmPkgPackageRef)> {
+    match repository {
+        ComponentRepository::Local { root, package } => {
+            let config = WasmPkgConfig::from_toml(&format!(
+                r#"
+[package_registry_overrides]
+"{package}" = "local.trustmee.test"
+
+[registry."local.trustmee.test"]
+type = "local"
+[registry."local.trustmee.test".local]
+root = "{root}"
+"#,
+                package = package,
+                root = root.display(),
+            ))
+            .context("build local wasm_pkg_client config")?;
+            Ok((WasmPkgClient::new(config), package))
+        }
+        ComponentRepository::Remote {
+            registry,
+            package,
+            namespace_prefix,
+            protocol,
+        } => {
+            let mut protocol_configs: HashMap<String, serde_json::Map<String, serde_json::Value>> =
+                HashMap::new();
+            let mut oci_metadata = serde_json::Map::new();
+            oci_metadata.insert(
+                "registry".to_string(),
+                JsonValue::String(registry.to_string()),
+            );
+            if let Some(namespace_prefix) = namespace_prefix {
+                oci_metadata.insert(
+                    "namespacePrefix".to_string(),
+                    JsonValue::String(namespace_prefix),
+                );
+            }
+            protocol_configs.insert("oci".to_string(), oci_metadata);
+
+            let mut metadata = WasmPkgRegistryMetadata::default();
+            metadata.preferred_protocol = Some("oci".to_string());
+            metadata.protocol_configs = protocol_configs;
+
+            let mut config = WasmPkgConfig::empty();
+            config.set_package_registry_override(
+                package.clone(),
+                WasmPkgRegistryMapping::Custom(WasmPkgCustomConfig {
+                    registry: registry.clone(),
+                    metadata,
+                }),
+            );
+
+            let registry_config = config.get_or_insert_registry_config_mut(&registry);
+            registry_config.set_default_backend(Some("oci".to_string()));
+            let mut client_config = wasm_pkg_client::oci::client::ClientConfig::default();
+            client_config.protocol = match protocol {
+                ComponentRepositoryProtocol::Http => WasmPkgClientProtocol::Http,
+                ComponentRepositoryProtocol::Https => WasmPkgClientProtocol::Https,
+            };
+            registry_config
+                .set_backend_config(
+                    "oci",
+                    OciRegistryConfig {
+                        client_config,
+                        credentials: None,
+                    },
+                )
+                .context("configure OCI wasm_pkg_client backend")?;
+
+            Ok((WasmPkgClient::new(config), package))
+        }
+    }
+}
+
+fn run_async_result<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("create Tokio runtime for wasm_pkg_client")?;
+    runtime.block_on(future)
 }
 
 fn parse_media_type(raw: &str) -> Result<ParsedMediaType> {
@@ -852,24 +956,15 @@ fn decode_base64url(input: &str) -> Result<Vec<u8>> {
         .map_err(|err| anyhow!("invalid base64url data: {err}"))
 }
 
-impl OciScheme {
-    fn as_str(self) -> &'static str {
-        match self {
-            OciScheme::File => "file",
-            OciScheme::Http => "http",
-            OciScheme::Https => "https",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_indicator, component_id_for_bytes, component_reference_for_id,
-        parse_cbor_trustmee_eat, parse_media_type, parse_oci_reference, CborValue,
-        ExternalCmwIndicator, Integer, RecordRole, DEFAULT_COMPONENT_OCI_BASE,
-        TRUSTMEE_CBOR_KEY_COMPONENT_ID, TRUSTMEE_CBOR_KEY_EAT_PROFILE, TRUSTMEE_CBOR_KEY_EVIDENCE,
-        TRUSTMEE_CBOR_KEY_EVIDENCE_TYPE, TRUSTMEE_EAT_PROFILE,
+        classify_indicator, component_id_for_bytes, component_version_for_id,
+        parse_cbor_trustmee_eat, parse_component_repository_base, parse_media_type, CborValue,
+        ComponentRepository, ComponentRepositoryProtocol, ExternalCmwIndicator, Integer,
+        RecordRole, DEFAULT_COMPONENT_OCI_BASE, TRUSTMEE_CBOR_KEY_COMPONENT_ID,
+        TRUSTMEE_CBOR_KEY_EAT_PROFILE, TRUSTMEE_CBOR_KEY_EVIDENCE, TRUSTMEE_CBOR_KEY_EVIDENCE_TYPE,
+        TRUSTMEE_EAT_PROFILE,
     };
 
     #[test]
@@ -894,12 +989,24 @@ mod tests {
     }
 
     #[test]
-    fn component_reference_defaults_to_placeholder_registry() {
-        let reference = component_reference_for_id("component-abc", None);
-        assert_eq!(
-            reference,
-            format!("{DEFAULT_COMPONENT_OCI_BASE}:component-abc")
-        );
+    fn parse_component_repository_base_defaults_to_placeholder_registry() {
+        let parsed = parse_component_repository_base(DEFAULT_COMPONENT_OCI_BASE)
+            .expect("parse default base");
+
+        match parsed {
+            ComponentRepository::Remote {
+                registry,
+                package,
+                namespace_prefix,
+                protocol,
+            } => {
+                assert_eq!(registry.to_string(), "registry.example.com");
+                assert_eq!(package.to_string(), "trustmee:verifier-components");
+                assert_eq!(namespace_prefix, None);
+                assert_eq!(protocol, ComponentRepositoryProtocol::Https);
+            }
+            other => panic!("expected remote repository, got {other:?}"),
+        }
     }
 
     #[test]
@@ -916,23 +1023,93 @@ mod tests {
     }
 
     #[test]
-    fn parse_oci_reference_supports_http_override() {
+    fn parse_component_repository_base_supports_http_override() {
         let parsed =
-            parse_oci_reference("oci+http://127.0.0.1:5000/trustmee/components:component-abc")
-                .expect("parse oci reference");
-        assert_eq!(parsed.registry, "127.0.0.1:5000");
-        assert_eq!(parsed.repository, "trustmee/components");
-        assert_eq!(parsed.reference, "component-abc");
-        assert_eq!(parsed.scheme.as_str(), "http");
+            parse_component_repository_base("oci+http://127.0.0.1:5000/trustmee/components")
+                .expect("parse oci base");
+
+        match parsed {
+            ComponentRepository::Remote {
+                registry,
+                package,
+                namespace_prefix,
+                protocol,
+            } => {
+                assert_eq!(registry.to_string(), "127.0.0.1:5000");
+                assert_eq!(package.to_string(), "trustmee:components");
+                assert_eq!(namespace_prefix, None);
+                assert_eq!(protocol, ComponentRepositoryProtocol::Http);
+            }
+            other => panic!("expected remote repository, got {other:?}"),
+        }
     }
 
     #[test]
-    fn parse_oci_reference_supports_file_override() {
-        let parsed = parse_oci_reference("file:///tmp/trustmee/components:component-abc")
-            .expect("parse file oci reference");
-        assert_eq!(parsed.repository, "/tmp/trustmee/components");
-        assert_eq!(parsed.reference, "component-abc");
-        assert_eq!(parsed.scheme.as_str(), "file");
+    fn parse_component_repository_base_supports_prefixes() {
+        let parsed = parse_component_repository_base(
+            "oci://ghcr.io/webassembly/trustmee/verifier-components",
+        )
+        .expect("parse OCI base");
+
+        match parsed {
+            ComponentRepository::Remote {
+                registry,
+                package,
+                namespace_prefix,
+                protocol,
+            } => {
+                assert_eq!(registry.to_string(), "ghcr.io");
+                assert_eq!(package.to_string(), "trustmee:verifier-components");
+                assert_eq!(namespace_prefix.as_deref(), Some("webassembly/"));
+                assert_eq!(protocol, ComponentRepositoryProtocol::Https);
+            }
+            other => panic!("expected remote repository, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_component_repository_base_supports_file_override() {
+        let parsed = parse_component_repository_base("file:///tmp/trustmee/verifier-components")
+            .expect("parse file base");
+
+        match parsed {
+            ComponentRepository::Local { root, package } => {
+                assert_eq!(root, std::path::PathBuf::from("/tmp"));
+                assert_eq!(package.to_string(), "trustmee:verifier-components");
+            }
+            other => panic!("expected local repository, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn component_version_for_id_maps_digest_to_semver() {
+        let component_id =
+            "component-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let version = component_version_for_id(component_id).expect("derive package version");
+        assert_eq!(
+            version.to_string(),
+            "0.0.0-component.sha0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn component_version_for_id_rejects_invalid_component_id() {
+        let err = component_version_for_id("component-NOT-HEX")
+            .expect_err("invalid component_id must fail");
+        assert!(
+            format!("{err:#}").contains("lowercase SHA-256 digest"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_component_repository_base_rejects_missing_package_segments() {
+        let err = parse_component_repository_base("oci://ghcr.io/trustmee")
+            .expect_err("missing package path must fail");
+        assert!(
+            format!("{err:#}").contains("<namespace>/<package>"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

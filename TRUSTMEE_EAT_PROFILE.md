@@ -215,3 +215,8 @@ This profile does not carry a verifier download URL.
 Verifier component location is resolved outside the EAT:
 - first from a stapled `application/wasm` endorsement in the enclosing CMW collection
 - otherwise from an out-of-band OCI repository base combined with `component_id`
+
+When the host uses `wasm_pkg_client` for OCI resolution, the out-of-band repository base is mapped as follows:
+- the final two base-path segments select Wasm package `<namespace>:<package>`
+- any earlier path segments become the OCI namespace prefix
+- `component_id = component-<sha256>` maps to package version `0.0.0-component.sha<sha256>`

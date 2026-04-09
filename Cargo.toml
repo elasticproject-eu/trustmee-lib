@@ -12,6 +12,7 @@ base64 = "0.22.1"
 ciborium = "0.2.2"
 clap = { version = "4", features = ["derive"] }
 cmw = "0.1.0"
+futures-util = "0.3"
 hex = "0.4.3"
 openssl = "0.10.75"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
@@ -20,7 +21,9 @@ serde_json = "1.0"
 sev = { git = "https://github.com/virtee/sev", rev = "d487809188c3c92e397bc92e2cb2a85eb982c980", default-features = false, features = ["openssl", "snp", "serde"] }
 sha2 = "0.10"
 strum = { version = "0.27", features = ["derive"] }
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 tracing = "0.1.43"
+wasm-pkg-client = "0.15"
 wasmtime = { version = "41", features = ["component-model"] }
 wasmtime-wasi = { version = "41" }
 wasmtime-wasi-http = { version = "41" }

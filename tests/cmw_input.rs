@@ -10,8 +10,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
+    future::Future,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
+};
+use wasm_pkg_client::{
+    Client as WasmPkgClient, Config as WasmPkgConfig, PackageRef as WasmPkgPackageRef,
+    PublishOpts as WasmPkgPublishOpts, Version as WasmPkgVersion,
 };
 use wasm_verification_component::{
     component_id_for_component_bytes, VerifyOptions, WasmVerificationComponent,
@@ -293,28 +298,79 @@ fn cached_component_path(options: &VerifyOptions, component_id: &str) -> PathBuf
         .join(format!("{component_id}.wasm"))
 }
 
+fn run_async<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("create tokio runtime for wasm_pkg_client tests")
+        .block_on(future)
+}
+
+fn component_version_for_id(component_id: &str) -> WasmPkgVersion {
+    let digest = component_id
+        .strip_prefix("component-")
+        .expect("component_id prefix");
+    format!("0.0.0-component.sha{digest}")
+        .parse()
+        .expect("parse component version")
+}
+
+fn test_registry_package() -> WasmPkgPackageRef {
+    "trustmee:verifier-components"
+        .parse()
+        .expect("parse package ref")
+}
+
+fn create_empty_oci_file_store() -> String {
+    let repo_root = unique_test_dir("trustmee-empty-oci-store");
+    format!(
+        "file://{}/trustmee/verifier-components",
+        repo_root.display()
+    )
+}
+
 fn create_oci_file_store(component_id: &str, wasm_bytes: Vec<u8>) -> String {
-    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&wasm_bytes)));
-    let manifest = json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "layers": [{
-            "mediaType": "application/wasm",
-            "digest": digest,
-            "size": wasm_bytes.len(),
-        }]
-    })
-    .to_string();
-
     let repo_root = unique_test_dir("trustmee-oci-store");
-    let manifests_dir = repo_root.join("manifests");
-    let blobs_dir = repo_root.join("blobs");
-    fs::create_dir_all(&manifests_dir).expect("create manifests dir");
-    fs::create_dir_all(&blobs_dir).expect("create blobs dir");
-    fs::write(manifests_dir.join(&component_id), manifest).expect("write manifest");
-    fs::write(blobs_dir.join(&digest), wasm_bytes).expect("write blob");
+    let hint = format!(
+        "file://{}/trustmee/verifier-components",
+        repo_root.display()
+    );
+    let publish_input = repo_root.join("publish-input.wasm");
+    fs::write(&publish_input, wasm_bytes).expect("write publish input");
 
-    format!("file://{}", repo_root.display())
+    let package = test_registry_package();
+    let version = component_version_for_id(component_id);
+    let publish_root = repo_root.display().to_string();
+
+    run_async(async move {
+        let config = WasmPkgConfig::from_toml(&format!(
+            r#"
+[package_registry_overrides]
+"{package}" = "local.trustmee.test"
+
+[registry."local.trustmee.test"]
+type = "local"
+[registry."local.trustmee.test".local]
+root = "{root}"
+"#,
+            package = package,
+            root = publish_root,
+        ))
+        .expect("build local wasm_pkg_client config");
+        let client = WasmPkgClient::new(config);
+        client
+            .publish_release_file(
+                &publish_input,
+                WasmPkgPublishOpts {
+                    package: Some((package, version)),
+                    registry: Some("local.trustmee.test".parse().expect("parse registry")),
+                },
+            )
+            .await
+            .expect("publish local test component");
+    });
+
+    hint
 }
 
 #[test]
@@ -718,7 +774,7 @@ fn verify_cmw_returns_missing_wasm_component_error() {
 
     let mut options = default_options();
     options.cache_dir = unique_test_dir("trustmee-cmw-cache-missing-component");
-    options.component_repository_hint = Some("file:///definitely-missing-oci-store".to_string());
+    options.component_repository_hint = Some(create_empty_oci_file_store());
 
     let err = verifier
         .verify_cmw_bytes(&cmw, None, None, &options)
