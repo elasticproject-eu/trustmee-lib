@@ -31,6 +31,10 @@ struct Args {
     #[arg(long)]
     component_repository_hint: Option<String>,
 
+    /// Optional JSON trust store used to verify component signatures and execution policy
+    #[arg(long)]
+    component_trust_store: Option<PathBuf>,
+
     /// Print compact one-line JSON
     #[arg(long)]
     compact: bool,
@@ -44,6 +48,7 @@ fn main() -> Result<()> {
         cache_dir: args.cache_dir,
         pccs_url: args.pccs_url,
         component_repository_hint: args.component_repository_hint,
+        component_trust_store: args.component_trust_store,
     };
 
     let result = match (args.input, args.component, args.evidence) {

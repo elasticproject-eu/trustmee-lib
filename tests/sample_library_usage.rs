@@ -64,6 +64,7 @@ fn sample_library_usage_with_snp_json_evidence() -> Result<(), Box<dyn std::erro
         cache_dir: project_root.join(".wasm-verification-component-sample-test-cache"),
         pccs_url: None,
         component_repository_hint: None,
+        component_trust_store: None,
     };
 
     let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
@@ -114,6 +115,7 @@ fn sample_library_usage_with_snp_json_evidence_and_host_crypto_component(
         cache_dir: project_root.join(".wasm-verification-component-sample-host-crypto-cache"),
         pccs_url: None,
         component_repository_hint: None,
+        component_trust_store: None,
     };
 
     let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
@@ -142,6 +144,58 @@ fn sample_library_usage_with_snp_json_evidence_and_host_crypto_component(
 }
 
 #[test]
+fn sample_library_usage_with_sample_signed_snp_component_and_trust_store(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let project_root = project_root();
+
+    let component_path =
+        project_root.join("test_data/signature-demo/snp_verifier_component.signed.wasm");
+    let evidence_path = project_root.join("test_data/snp_evidence.json");
+    let trust_store_path =
+        project_root.join("test_data/signature-demo/snp_verifier_component.trust-store.json");
+
+    assert!(
+        component_path.exists(),
+        "sample test requires signed verifier component at {}",
+        component_path.display()
+    );
+    assert!(
+        evidence_path.exists(),
+        "sample test requires evidence file at {}",
+        evidence_path.display()
+    );
+    assert!(
+        trust_store_path.exists(),
+        "sample test requires trust store at {}",
+        trust_store_path.display()
+    );
+
+    let verifier = WasmVerificationComponent::new()?;
+    let options = VerifyOptions {
+        cache_dir: project_root.join(".wasm-verification-component-sample-signed-cache"),
+        pccs_url: None,
+        component_repository_hint: None,
+        component_trust_store: Some(trust_store_path),
+    };
+
+    let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
+    let expected_hash = expected_component_hash(
+        &project_root.join("test_data/signature-demo/snp_verifier_component.signed.wasm"),
+    )?;
+
+    assert_eq!(result["reported_tcb_snp"], 23);
+    assert_eq!(result["reported_tcb_bootloader"], 10);
+    assert_claims_type(&result, "snp");
+    assert_eq!(
+        result["verifier_component_sha256"].as_str(),
+        Some(expected_hash.as_str())
+    );
+    assert_snp_hex_claims(&result);
+
+    Ok(())
+}
+
+#[test]
 fn sample_library_usage_with_tdx_quote() -> Result<(), Box<dyn std::error::Error>> {
     let project_root = project_root();
     let component_path = project_root.join("test_data/tdx_verifier_component.wasm");
@@ -163,6 +217,7 @@ fn sample_library_usage_with_tdx_quote() -> Result<(), Box<dyn std::error::Error
         cache_dir: project_root.join(".wasm-verification-component-sample-tdx-cache"),
         pccs_url: std::env::var("WASM_VERIFICATION_COMPONENT_PCCS_URL").ok(),
         component_repository_hint: None,
+        component_trust_store: None,
     };
 
     let result = verifier.verify_paths(component_path, evidence_path, None, None, &options)?;
