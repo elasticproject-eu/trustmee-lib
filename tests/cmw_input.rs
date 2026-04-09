@@ -22,6 +22,7 @@ use wasm_verification_component::{
     component_id_for_component_bytes, VerifyOptions, WasmVerificationComponent,
     SNP_COLLATERAL_MEDIA_TYPE, TRUSTMEE_COLLECTION_TYPE, TRUSTMEE_EAT_PROFILE,
 };
+use wasmsign2::{KeyPair, Module, PublicKey};
 
 const CMW_INDICATOR_ENDORSEMENT: u64 = 1 << 1;
 const CMW_INDICATOR_EVIDENCE: u64 = 1 << 2;
@@ -49,37 +50,22 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn workspace_root() -> PathBuf {
-    project_root()
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn built_component_path(name: &str) -> PathBuf {
-    workspace_root()
-        .join("wasm-verification-components/target/wasm32-wasip2/debug")
-        .join(name)
-}
-
-fn built_release_component_path(name: &str) -> PathBuf {
-    workspace_root()
-        .join("wasm-verification-components/target/wasm32-wasip2/release")
-        .join(name)
+fn test_data_component_path(name: &str) -> PathBuf {
+    project_root().join("test_data").join(name)
 }
 
 fn host_crypto_component_bytes() -> Vec<u8> {
-    let path = built_component_path("snp_verifier_host_crypto_component.wasm");
+    let path = test_data_component_path("snp_verifier_host_crypto_component.wasm");
     fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 fn plain_snp_component_bytes() -> Vec<u8> {
-    let path = built_release_component_path("snp_verifier_component.wasm");
+    let path = test_data_component_path("snp_verifier_component.wasm");
     fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
 fn tdx_component_bytes() -> Vec<u8> {
-    let path = built_release_component_path("tdx_verifier_component.wasm");
+    let path = test_data_component_path("tdx_verifier_component.wasm");
     fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
@@ -115,7 +101,74 @@ fn default_options() -> VerifyOptions {
         cache_dir: unique_test_dir("trustmee-cmw-cache-default"),
         pccs_url: None,
         component_repository_hint: None,
+        component_trust_store: None,
     }
+}
+
+fn sample_plain_snp_component_bytes() -> Vec<u8> {
+    let path = project_root().join("test_data/snp_verifier_component.wasm");
+    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn sample_snp_evidence_json_bytes() -> Vec<u8> {
+    let path = project_root().join("test_data/snp_evidence.json");
+    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn sign_component_bytes(component_bytes: &[u8]) -> (Vec<u8>, PublicKey) {
+    let key_pair = KeyPair::generate();
+    let public_key = key_pair.pk.clone().attach_default_key_id();
+    let key_id = public_key
+        .key_id()
+        .expect("attached default key id")
+        .clone();
+    let module = Module::deserialize(&mut &component_bytes[..])
+        .expect("parse verifier component as signable wasm payload");
+    let signed_module = key_pair
+        .sk
+        .sign(module, Some(&key_id))
+        .expect("sign verifier component");
+    let mut signed_component_bytes = Vec::new();
+    signed_module
+        .serialize(&mut signed_component_bytes)
+        .expect("serialize signed component");
+    (signed_component_bytes, public_key)
+}
+
+fn multi_sign_component_bytes(component_bytes: &[u8]) -> (Vec<u8>, Vec<PublicKey>) {
+    let first_key_pair = KeyPair::generate();
+    let first_public_key = first_key_pair.pk.clone().attach_default_key_id();
+    let first_key_id = first_public_key
+        .key_id()
+        .expect("attached default key id")
+        .clone();
+
+    let second_key_pair = KeyPair::generate();
+    let second_public_key = second_key_pair.pk.clone().attach_default_key_id();
+    let second_key_id = second_public_key
+        .key_id()
+        .expect("attached default key id")
+        .clone();
+
+    let module = Module::deserialize(&mut &component_bytes[..])
+        .expect("parse verifier component as signable wasm payload");
+    let (first_signed_module, _) = first_key_pair
+        .sk
+        .sign_multi(module, Some(&first_key_id), false, false)
+        .expect("sign verifier component with first key");
+    let (multi_signed_module, _) = second_key_pair
+        .sk
+        .sign_multi(first_signed_module, Some(&second_key_id), false, false)
+        .expect("sign verifier component with second key");
+
+    let mut signed_component_bytes = Vec::new();
+    multi_signed_module
+        .serialize(&mut signed_component_bytes)
+        .expect("serialize multi-signed component");
+    (
+        signed_component_bytes,
+        vec![first_public_key, second_public_key],
+    )
 }
 
 fn assert_component_hash(result: &serde_json::Value, component_bytes: &[u8]) {
@@ -289,6 +342,30 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("{prefix}-{}-{now:x}", std::process::id()));
     fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
     dir
+}
+
+fn trust_store_path(prefix: &str) -> PathBuf {
+    unique_test_dir(prefix).join("component-trust-store.json")
+}
+
+fn write_trust_store(path: &std::path::Path, signers: Vec<(String, i64, bool, &str)>) {
+    let signers = signers
+        .into_iter()
+        .map(|(public_key, fuel, allow_network, valid_until)| {
+            json!({
+                "public_key": public_key,
+                "fuel": fuel,
+                "allow_network": allow_network,
+                "valid_until": valid_until,
+            })
+        })
+        .collect::<Vec<_>>();
+    let json = json!({ "signers": signers });
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&json).expect("serialize trust store"),
+    )
+    .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
 fn cached_component_path(options: &VerifyOptions, component_id: &str) -> PathBuf {
@@ -829,4 +906,282 @@ fn verify_cmw_rejects_duplicate_evidence_entries() {
         format!("{err:#}").contains("exactly one Evidence entry"),
         "unexpected error: {err:#}"
     );
+}
+
+#[test]
+fn verify_cmw_accepts_signed_component_with_trusted_signer_policy(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let verifier = WasmVerificationComponent::new()?;
+    let component_bytes = host_crypto_component_bytes();
+    let (signed_component_bytes, public_key) = sign_component_bytes(&component_bytes);
+    let component_id = component_id_for_component_bytes(&signed_component_bytes);
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let cmw = build_json_cmw(
+        &component_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                signed_component_bytes.clone(),
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-cmw-trusted-signer");
+    write_trust_store(
+        &trust_store,
+        vec![(public_key.to_pem(), -1, false, "2030-01-01T00:00:00Z")],
+    );
+    options.component_trust_store = Some(trust_store);
+
+    let result = verifier.verify_cmw_bytes(&cmw, None, None, &options)?;
+    assert_snp_basic_claims(&result);
+    assert_claims_type(&result, "snp");
+    assert_component_hash(&result, &signed_component_bytes);
+    Ok(())
+}
+
+#[test]
+fn verify_cmw_rejects_signed_component_with_untrusted_signer() {
+    let verifier = WasmVerificationComponent::new().expect("create verifier");
+    let component_bytes = host_crypto_component_bytes();
+    let (signed_component_bytes, _public_key) = sign_component_bytes(&component_bytes);
+    let component_id = component_id_for_component_bytes(&signed_component_bytes);
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+    let untrusted_key = KeyPair::generate().pk.attach_default_key_id();
+
+    let cmw = build_json_cmw(
+        &component_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                signed_component_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-cmw-untrusted-signer");
+    write_trust_store(
+        &trust_store,
+        vec![(untrusted_key.to_pem(), 1234, true, "2030-01-01T00:00:00Z")],
+    );
+    options.component_trust_store = Some(trust_store);
+
+    let err = verifier
+        .verify_cmw_bytes(&cmw, None, None, &options)
+        .expect_err("untrusted signer must fail");
+    assert!(
+        format!("{err:#}").contains("did not verify against any trusted public key"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn verify_cmw_rejects_signed_component_with_expired_signer() {
+    let verifier = WasmVerificationComponent::new().expect("create verifier");
+    let component_bytes = host_crypto_component_bytes();
+    let (signed_component_bytes, public_key) = sign_component_bytes(&component_bytes);
+    let component_id = component_id_for_component_bytes(&signed_component_bytes);
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let cmw = build_json_cmw(
+        &component_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                signed_component_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-cmw-expired-signer");
+    write_trust_store(
+        &trust_store,
+        vec![(public_key.to_pem(), 1234, true, "1970-01-01T00:00:01Z")],
+    );
+    options.component_trust_store = Some(trust_store);
+
+    let err = verifier
+        .verify_cmw_bytes(&cmw, None, None, &options)
+        .expect_err("expired signer must fail");
+    assert!(
+        format!("{err:#}").contains("expired trusted public key"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn verify_cmw_rejects_component_when_multiple_trusted_signers_match() {
+    let verifier = WasmVerificationComponent::new().expect("create verifier");
+    let component_bytes = host_crypto_component_bytes();
+    let (multi_signed_component_bytes, public_keys) = multi_sign_component_bytes(&component_bytes);
+    let component_id = component_id_for_component_bytes(&multi_signed_component_bytes);
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let cmw = build_json_cmw(
+        &component_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                multi_signed_component_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-cmw-multi-signer");
+    write_trust_store(
+        &trust_store,
+        public_keys
+            .iter()
+            .map(|public_key| (public_key.to_pem(), 1234, true, "2030-01-01T00:00:00Z"))
+            .collect(),
+    );
+    options.component_trust_store = Some(trust_store);
+
+    let err = verifier
+        .verify_cmw_bytes(&cmw, None, None, &options)
+        .expect_err("multiple trusted signers must fail");
+    assert!(
+        format!("{err:#}").contains("multiple trusted public keys"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn verify_cmw_reloads_trust_store_for_cached_component() -> Result<(), Box<dyn std::error::Error>> {
+    let verifier = WasmVerificationComponent::new()?;
+    let component_bytes = host_crypto_component_bytes();
+    let (signed_component_bytes, public_key) = sign_component_bytes(&component_bytes);
+    let component_id = component_id_for_component_bytes(&signed_component_bytes);
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let cmw = build_json_cmw(
+        &component_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                signed_component_bytes.clone(),
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-cmw-reload-trust-store");
+    write_trust_store(
+        &trust_store,
+        vec![(public_key.to_pem(), -1, true, "2030-01-01T00:00:00Z")],
+    );
+    options.component_trust_store = Some(trust_store.clone());
+
+    let first_result = verifier.verify_cmw_bytes(&cmw, None, None, &options)?;
+    assert_snp_basic_claims(&first_result);
+
+    write_trust_store(
+        &trust_store,
+        vec![(public_key.to_pem(), 1234, true, "1970-01-01T00:00:01Z")],
+    );
+
+    let err = verifier
+        .verify_cmw_bytes(&cmw, None, None, &options)
+        .expect_err("expired trust store entry must be re-evaluated");
+    assert!(
+        format!("{err:#}").contains("expired trusted public key"),
+        "unexpected error: {err:#}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn verify_bytes_keeps_legacy_behavior_without_trust_store_and_accepts_trust_store_policy(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let verifier = WasmVerificationComponent::new()?;
+    let component_bytes = sample_plain_snp_component_bytes();
+    let evidence_bytes = sample_snp_evidence_json_bytes();
+    let (signed_component_bytes, public_key) = sign_component_bytes(&component_bytes);
+
+    let legacy_result = verifier.verify_bytes(
+        &signed_component_bytes,
+        &evidence_bytes,
+        None,
+        None,
+        &default_options(),
+    )?;
+    assert_claims_type(&legacy_result, "snp");
+    assert_eq!(legacy_result["reported_tcb_snp"], 23);
+
+    let mut options = default_options();
+    let trust_store = trust_store_path("trustmee-direct-trusted-signer");
+    write_trust_store(
+        &trust_store,
+        vec![(public_key.to_pem(), -1, true, "2030-01-01T00:00:00Z")],
+    );
+    options.component_trust_store = Some(trust_store);
+
+    let trusted_result = verifier.verify_bytes(
+        &signed_component_bytes,
+        &evidence_bytes,
+        None,
+        None,
+        &options,
+    )?;
+    assert_claims_type(&trusted_result, "snp");
+    assert_eq!(trusted_result["reported_tcb_snp"], 23);
+    assert_component_hash(&trusted_result, &signed_component_bytes);
+
+    Ok(())
 }

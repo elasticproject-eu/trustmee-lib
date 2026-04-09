@@ -34,9 +34,43 @@ If the matching Wasm verification component is not stapled into the CMW, the hos
 cargo run -p wasm-verification-component -- \
   --input <path-to-cmw-file> \
   --component-repository-hint <oci-base> \
+  --component-trust-store <trust-store.json> \
   --cache-dir <cache-dir> \
   --compact
 ```
+
+## Component trust store
+
+When `--component-trust-store` is provided, the library verifies embedded verifier-component signatures with `wasmsign2` before executing the component.
+
+Trust store JSON:
+
+```json
+{
+  "signers": [
+    {
+      "public_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n",
+      "fuel": -1,
+      "allow_network": true,
+      "valid_until": "2026-12-31T23:59:59Z"
+    }
+  ]
+}
+```
+
+Notes:
+
+- `public_key` accepts PEM or OpenSSH text. Hex, base64, and base64url encodings of raw `wasmsign2` key bytes are accepted too.
+- `fuel = -1` means unlimited Wasmtime fuel. Any other value must be a non-negative integer.
+- `valid_until` must be an RFC3339 UTC timestamp.
+
+Execution policy:
+
+- CMW verification is restrictive by default.
+- An unsigned component runs with `1_000_000_000` Wasmtime fuel and no outbound network access.
+- A signed component must verify against exactly one trusted, unexpired signer entry. That entry decides the `fuel` limit and whether outbound network access is allowed.
+- If a signature is present but invalid, expired, untrusted, or ambiguous, verification fails before the component is instantiated.
+- Direct `verify_bytes` and `verify_paths` calls keep legacy behavior unless a trust store is explicitly supplied.
 
 ## OCI package mapping
 
@@ -149,6 +183,30 @@ The `test_data/` directory includes sample verification components and evidence 
 - `test_data/snp_verifier_host_crypto_component.wasm`
 - `test_data/tdx_quote.bin`
 - `test_data/snp_evidence.json`
+
+Signed sample assets are available under `test_data/signature-demo/`:
+
+- `test_data/signature-demo/snp_verifier_component.private.pem`
+- `test_data/signature-demo/snp_verifier_component.public.pem`
+- `test_data/signature-demo/snp_verifier_component.trust-store.json`
+- `test_data/signature-demo/snp_verifier_component.signed.wasm`
+
+These files are for local testing only.
+
+## Manual SNP Signature Demo
+
+Run the ready-made manual test script:
+
+```bash
+./scripts/test_snp_signature_manual.sh
+```
+
+The script checks:
+
+- unsigned SNP component without a trust store succeeds
+- signed SNP component with the sample trust store succeeds
+- signed SNP component with an expired trust store fails
+- signed SNP component without a trust store still succeeds in direct mode for compatibility
 
 ## Tests
 

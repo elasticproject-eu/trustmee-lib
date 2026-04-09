@@ -67,6 +67,7 @@ fn main() -> Result<()> {
         cache_dir: args.cache_dir.clone(),
         pccs_url: None,
         component_repository_hint: None,
+        component_trust_store: None,
     };
 
     let prime_start = Instant::now();

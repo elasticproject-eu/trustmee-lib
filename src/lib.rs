@@ -1,16 +1,26 @@
 use anyhow::{anyhow, bail, Context, Result};
+use component_signature::{
+    resolve_execution_policy_for_cmw, resolve_execution_policy_for_direct, ExecutionPolicy,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::SystemTime,
 };
 use trustmee_input::{ComponentVerifierInput, ParsedCmwInput};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::WasiCtxView;
+use wasmtime_wasi_http::{
+    bindings::http::types::ErrorCode as WasiHttpErrorCode,
+    body::HyperOutgoingBody,
+    types::{default_send_request, HostFutureIncomingResponse, OutgoingRequestConfig},
+};
 
+mod component_signature;
 mod host_crypto;
 mod trustmee_input;
 
@@ -39,6 +49,7 @@ pub struct VerifyOptions {
     pub cache_dir: PathBuf,
     pub pccs_url: Option<String>,
     pub component_repository_hint: Option<String>,
+    pub component_trust_store: Option<PathBuf>,
 }
 
 impl Default for VerifyOptions {
@@ -47,6 +58,7 @@ impl Default for VerifyOptions {
             cache_dir: default_cache_dir(),
             pccs_url: None,
             component_repository_hint: None,
+            component_trust_store: None,
         }
     }
 }
@@ -61,15 +73,23 @@ pub struct LoadedWasmComponent {
     inner: Arc<LoadedWasmComponentInner>,
 }
 
+impl LoadedWasmComponent {
+    fn component_bytes(&self) -> &[u8] {
+        &self.inner.component_bytes
+    }
+}
+
 struct LoadedWasmComponentInner {
     pre: VerifierPre<HostState>,
     component_hash: [u8; 32],
+    component_bytes: Arc<[u8]>,
 }
 
 impl WasmVerificationComponent {
     pub fn new() -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
+        config.consume_fuel(true);
         let cache = wasmtime::Cache::from_file(Some(&ensure_default_compile_cache_config()?))
             .context("load wasmtime compiled component cache configuration")?;
         config.cache(Some(cache));
@@ -95,7 +115,6 @@ impl WasmVerificationComponent {
         let component = self
             .load_component(component_bytes)
             .context("load wasm verifier component")?;
-
         self.verify_loaded_component(
             &component,
             evidence_bytes,
@@ -142,12 +161,19 @@ impl WasmVerificationComponent {
                     .context("load wasm verifier component from CMW input")?
             }
         };
+        let execution_policy = resolve_execution_policy_for_cmw(
+            component.component_bytes(),
+            options.component_trust_store.as_deref(),
+            SystemTime::now(),
+        )
+        .context("resolve verifier component execution policy")?;
 
         let result = self.verify_loaded_component_input(
             &component,
             verifier_input,
             expected_report_data,
             expected_init_data_hash,
+            &execution_policy,
             options,
         )?;
 
@@ -198,6 +224,7 @@ impl WasmVerificationComponent {
             inner: Arc::new(LoadedWasmComponentInner {
                 pre,
                 component_hash,
+                component_bytes: Arc::<[u8]>::from(component_bytes.to_vec()),
             }),
         };
 
@@ -220,11 +247,18 @@ impl WasmVerificationComponent {
         expected_init_data_hash: Option<&[u8]>,
         options: &VerifyOptions,
     ) -> Result<Value> {
+        let execution_policy = resolve_execution_policy_for_direct(
+            component.component_bytes(),
+            options.component_trust_store.as_deref(),
+            SystemTime::now(),
+        )
+        .context("resolve verifier component execution policy")?;
         self.verify_loaded_component_input(
             component,
             legacy_verifier_input(evidence_bytes),
             expected_report_data,
             expected_init_data_hash,
+            &execution_policy,
             options,
         )
     }
@@ -252,13 +286,17 @@ impl WasmVerificationComponent {
         verifier_input: ComponentVerifierInput,
         expected_report_data: Option<&[u8]>,
         expected_init_data_hash: Option<&[u8]>,
+        execution_policy: &ExecutionPolicy,
         options: &VerifyOptions,
     ) -> Result<Value> {
         std::fs::create_dir_all(&options.cache_dir)
             .with_context(|| format!("create {}", options.cache_dir.display()))?;
 
-        let state = HostState::new(&options.cache_dir)?;
+        let state = HostState::new(&options.cache_dir, execution_policy.network_allowed)?;
         let mut store = Store::new(&self.engine, state);
+        store
+            .set_fuel(execution_policy.fuel)
+            .context("apply wasmtime fuel limit")?;
 
         let bindings = component
             .inner
@@ -571,10 +609,11 @@ struct HostState {
     table: ResourceTable,
     wasi: wasmtime_wasi::WasiCtx,
     http: wasmtime_wasi_http::WasiHttpCtx,
+    network_allowed: bool,
 }
 
 impl HostState {
-    fn new(cache_dir: &Path) -> Result<Self> {
+    fn new(cache_dir: &Path, network_allowed: bool) -> Result<Self> {
         let mut wasi = wasmtime_wasi::WasiCtxBuilder::new();
         wasi.inherit_stdio();
 
@@ -586,6 +625,7 @@ impl HostState {
             table: ResourceTable::new(),
             wasi: wasi.build(),
             http: wasmtime_wasi_http::WasiHttpCtx::new(),
+            network_allowed,
         })
     }
 }
@@ -606,6 +646,18 @@ impl wasmtime_wasi_http::WasiHttpView for HostState {
 
     fn ctx(&mut self) -> &mut wasmtime_wasi_http::WasiHttpCtx {
         &mut self.http
+    }
+
+    fn send_request(
+        &mut self,
+        request: hyper::Request<HyperOutgoingBody>,
+        config: OutgoingRequestConfig,
+    ) -> wasmtime_wasi_http::HttpResult<HostFutureIncomingResponse> {
+        if !self.network_allowed {
+            return Err(WasiHttpErrorCode::HttpRequestDenied.into());
+        }
+
+        Ok(default_send_request(request, config))
     }
 }
 
@@ -678,18 +730,43 @@ impl trustee::verifier::snp_host_crypto_interface::Host for HostState {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_compile_cache_dir, transform_trustmee_claims, WasmVerificationComponent};
+    use super::{
+        default_compile_cache_dir, transform_trustmee_claims, HostState, VerifyOptions,
+        WasmVerificationComponent,
+    };
     use serde_json::json;
-    use std::{path::PathBuf, sync::Arc};
+    use std::{
+        path::PathBuf,
+        sync::Arc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use wasmtime_wasi_http::{
+        bindings::http::types::ErrorCode as WasiHttpErrorCode, types::OutgoingRequestConfig,
+        WasiHttpView,
+    };
 
     fn project_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}-{}-{now:x}", std::process::id()))
     }
 
     #[test]
     fn test_default_compile_cache_dir_is_absolute() {
         let dir = default_compile_cache_dir().expect("resolve compile cache dir");
         assert!(dir.is_absolute());
+    }
+
+    #[test]
+    fn test_verify_options_default_leaves_component_trust_store_unset() {
+        let options = VerifyOptions::default();
+        assert!(options.component_trust_store.is_none());
     }
 
     #[test]
@@ -761,5 +838,32 @@ mod tests {
             format!("{err:#}").contains("claims_type"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn test_host_state_denies_network_when_disabled() {
+        let cache_dir = unique_temp_dir("trustmee-host-state-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .unwrap_or_else(|e| panic!("create {}: {e}", cache_dir.display()));
+        let mut state = HostState::new(&cache_dir, false).expect("create host state");
+        let request = hyper::Request::builder()
+            .uri("https://example.com/")
+            .body(wasmtime_wasi_http::body::HyperOutgoingBody::default())
+            .expect("build request");
+
+        let err = <HostState as WasiHttpView>::send_request(
+            &mut state,
+            request,
+            OutgoingRequestConfig {
+                use_tls: true,
+                connect_timeout: Duration::from_secs(1),
+                first_byte_timeout: Duration::from_secs(1),
+                between_bytes_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect_err("network should be denied");
+
+        let err_code = err.downcast().expect("downcast to wasi-http error code");
+        assert!(matches!(err_code, WasiHttpErrorCode::HttpRequestDenied));
     }
 }
