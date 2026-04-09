@@ -24,8 +24,9 @@ The TrustMee EAT payload carries:
 - `evidence_type`
 
 If the matching Wasm verification component is not stapled into the CMW, the host resolves it from:
-- default OCI base: `oci://registry.example.com/trustmee/verifier-components`
+- compiled-in placeholder OCI base: `oci://registry.example.com/trustmee/verifier-components`
 - optional override: `--component-repository-hint`
+- recommended deployment base: `oci://ghcr.io/<github-owner>/trustmee-verifier-components`
 
 ## CLI usage
 
@@ -36,6 +37,70 @@ cargo run -p wasm-verification-component -- \
   --cache-dir <cache-dir> \
   --compact
 ```
+
+## OCI package mapping
+
+The TrustMee wire format stays digest-based. The host maps that digest onto `wasm_pkg_client` package coordinates at fetch time:
+
+- repository base: `oci://<registry>/<prefix...>/<namespace>/<package>`
+- Wasm package ref: `<namespace>:<package>`
+- OCI namespace prefix: `<prefix...>/` when extra path segments are present before the final two segments
+- component version: `component_id = component-<sha256>` maps to package version `0.0.0-component.sha<sha256>`
+
+Examples:
+
+- `oci://ghcr.io/acme/trustmee-verifier-components`
+  - package: `acme:trustmee-verifier-components`
+  - version for a component digest: `0.0.0-component.sha0123...`
+- `oci://ghcr.io/webassembly/acme/trustmee-verifier-components`
+  - package: `acme:trustmee-verifier-components`
+  - namespace prefix: `webassembly/`
+- `file:///tmp/local-registry/acme/trustmee-verifier-components`
+  - local backend root: `/tmp/local-registry`
+  - package: `acme:trustmee-verifier-components`
+
+## Recommended registry
+
+For public or shared verifier components, use GitHub Container Registry (`ghcr.io`):
+
+- it is a standard OCI registry
+- public packages can be pulled anonymously
+- `wasm-pkg-tools` already documents GHCR-backed Wasm package layouts
+- it fits the package mapping above without introducing TrustMee-specific registry requirements
+
+For private internal deployments, use either private GHCR or a self-hosted OCI registry such as Harbor. The TrustMee client-side mapping stays the same.
+
+## Publishing components to GHCR
+
+1. Choose a base such as `oci://ghcr.io/<github-owner>/trustmee-verifier-components`.
+2. Build the Wasm component and compute its TrustMee `component_id`.
+3. Convert that digest to the package version `0.0.0-component.sha<sha256>`.
+4. Publish the component to package `<github-owner>:trustmee-verifier-components` at that version.
+
+The simplest flow uses `wkg` from `wasm-pkg-tools`.
+
+Example config at `~/.config/wasm-pkg/config.toml`:
+
+```toml
+[registry."ghcr.io"]
+type = "oci"
+[registry."ghcr.io".oci]
+auth = { username = "<github-username>", password = "<github-pat-with-write:packages>" }
+```
+
+Example publish command:
+
+```bash
+wkg publish ./path/to/verifier_component.wasm \
+  --package <github-owner>:trustmee-verifier-components@0.0.0-component.sha<sha256> \
+  --registry ghcr.io
+```
+
+Notes:
+
+- For private GHCR packages, readers need `read:packages`.
+- In GitHub Actions, you can usually publish with `GITHUB_TOKEN` when the package is associated with the workflow repository.
+- If you publish programmatically, use `wasm_pkg_client::Client::publish_release_data` or `publish_release_file` with the same package/version mapping shown above.
 
 ## TrustMee CMW shape
 

@@ -60,6 +60,11 @@ Rules:
 
 If no matching stapled Wasm component is present, the host resolves the verifier component externally using `component_id`. The CMW collection does not carry a verifier URL or OCI reference.
 
+The repository mapping remains out-of-band:
+- the final two configured repository-base path segments select Wasm package `<namespace>:<package>`
+- any earlier configured path segments become the OCI namespace prefix
+- `component_id = component-<sha256>` maps to package version `0.0.0-component.sha<sha256>`
+
 ## JSON Encoding
 
 In JSON form:
