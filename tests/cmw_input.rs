@@ -21,6 +21,7 @@ use wasm_pkg_client::{
 use wasm_verification_component::{
     component_id_for_component_bytes, VerifyOptions, WasmVerificationComponent,
     SNP_COLLATERAL_MEDIA_TYPE, TRUSTMEE_COLLECTION_TYPE, TRUSTMEE_EAT_PROFILE,
+    TRUSTMEE_OUTPUT_EAT_PROFILE,
 };
 use wasmsign2::{KeyPair, Module, PublicKey};
 
@@ -183,11 +184,19 @@ fn assert_claims_type(result: &serde_json::Value, expected: &str) {
     assert_eq!(result["claims_type"].as_str(), Some(expected));
 }
 
+fn assert_output_eat_profile(result: &serde_json::Value) {
+    assert_eq!(
+        result["eat_profile"].as_str(),
+        Some(TRUSTMEE_OUTPUT_EAT_PROFILE)
+    );
+}
+
 fn claims(result: &serde_json::Value) -> &serde_json::Value {
     &result["claims"]
 }
 
 fn assert_snp_basic_claims(result: &serde_json::Value) {
+    assert_output_eat_profile(result);
     assert_eq!(claims(result)["reported_tcb_snp"], 23);
     assert_eq!(claims(result)["reported_tcb_bootloader"], 10);
     assert!(
@@ -577,6 +586,7 @@ fn verify_json_cmw_with_stapled_tdx_component_and_quote() -> Result<(), Box<dyn 
     );
 
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &default_options())?;
+    assert_output_eat_profile(&result);
     assert!(
         claims(&result).get("quote").is_some(),
         "quote claim must be present"

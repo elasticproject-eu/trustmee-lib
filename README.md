@@ -4,6 +4,7 @@
 
 Normative format documents:
 - `TRUSTMEE_EAT_PROFILE.md`
+- `TRUSTMEE_OUTPUT_EAT_PROFILE.md`
 - `TRUSTMEE_CMW_COLLECTION_TYPE.md`
 
 ## Related projects
@@ -17,6 +18,9 @@ The primary input is a CMW Collection that contains:
 - exactly one TrustMee-profile EAT Evidence item
 - zero or more endorsements
 - optionally a stapled Wasm verification component as an endorsement
+
+TrustMee CMW verification returns a JSON output envelope documented in
+`TRUSTMEE_OUTPUT_EAT_PROFILE.md`.
 
 The TrustMee EAT payload carries:
 - `component_id`
