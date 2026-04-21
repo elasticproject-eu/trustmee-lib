@@ -32,6 +32,8 @@ pub use trustmee_input::{
     TRUSTMEE_EAT_PROFILE,
 };
 
+pub const TRUSTMEE_OUTPUT_EAT_PROFILE: &str = "https://trustmee.invalid/eat/verification-result";
+
 wasmtime::component::bindgen!({
     path: "wit",
     world: "verifier",
@@ -482,6 +484,10 @@ fn transform_trustmee_claims(input_claims: Value) -> Result<Value> {
         remove_required_string_claim(&mut claims_map, VERIFIER_COMPONENT_SHA256_CLAIM)?;
 
     let mut trustmee_claims = Map::new();
+    trustmee_claims.insert(
+        "eat_profile".to_string(),
+        Value::String(TRUSTMEE_OUTPUT_EAT_PROFILE.to_string()),
+    );
     if let Some(init_data) = init_data {
         trustmee_claims.insert("init_data".to_string(), init_data);
     }
