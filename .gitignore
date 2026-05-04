@@ -1,2 +1,5 @@
 .wasm-verification-component-cache/
 target/
+perf-results
+perf-results copy
+.*

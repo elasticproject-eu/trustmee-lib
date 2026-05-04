@@ -29,6 +29,7 @@ pub const DEFAULT_COMPONENT_OCI_BASE: &str =
     "oci://registry.example.com/trustmee/verifier-components";
 pub const WASM_MEDIA_TYPE: &str = "application/wasm";
 pub const SNP_COLLATERAL_MEDIA_TYPE: &str = "application/vnd.trustmee.snp-collateral+cbor";
+pub const TDX_COLLATERAL_MEDIA_TYPE: &str = "application/vnd.trustmee.tdx-collateral+cbor";
 
 const EAT_MEDIA_TYPE_CBOR: &str = "application/eat-ucs+cbor";
 const EAT_MEDIA_TYPE_JSON: &str = "application/eat-ucs+json";
