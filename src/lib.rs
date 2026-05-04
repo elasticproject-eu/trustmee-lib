@@ -1,4 +1,5 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Context};
+use thiserror::Error;
 use component_signature::{
     component_bytes_before_signature, resolve_execution_policy_for_cmw,
     resolve_execution_policy_for_direct, ExecutionPolicy,
@@ -25,15 +26,31 @@ mod component_signature;
 mod host_crypto;
 mod trustmee_input;
 
-pub use host_crypto::{
-    verify_snp_crypto_host, HostProcessorGeneration, HostVekKind, HostVerifiedVekMeta,
-};
+pub use host_crypto::{verify_snp_crypto_host, HostProcessorGeneration, HostVekKind, HostVerifiedVekMeta};
 pub use trustmee_input::{
     DEFAULT_COMPONENT_OCI_BASE, SNP_COLLATERAL_MEDIA_TYPE, TRUSTMEE_COLLECTION_TYPE,
     TRUSTMEE_EAT_PROFILE,
 };
 
 pub const TRUSTMEE_OUTPUT_EAT_PROFILE: &str = "https://trustmee.invalid/eat/verification-result";
+
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The verifier component rejected the attestation evidence.
+    #[error("attestation verification failed: {0}")]
+    VerificationFailed(String),
+    /// An internal error occurred (I/O, WASM engine, protocol parsing, network, etc.).
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        Error::Internal(format!("{e:#}"))
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 wasmtime::component::bindgen!({
     path: "wit",
@@ -62,6 +79,48 @@ impl Default for VerifyOptions {
             cache_dir: default_cache_dir(),
             component_repository_hint: None,
             component_trust_store: None,
+        }
+    }
+}
+
+impl VerifyOptions {
+    pub fn builder() -> VerifyOptionsBuilder {
+        VerifyOptionsBuilder {
+            cache_dir: default_cache_dir(),
+            component_repository_hint: None,
+            component_trust_store: None,
+        }
+    }
+}
+
+/// Builder for [`VerifyOptions`].
+pub struct VerifyOptionsBuilder {
+    cache_dir: PathBuf,
+    component_repository_hint: Option<String>,
+    component_trust_store: Option<PathBuf>,
+}
+
+impl VerifyOptionsBuilder {
+    pub fn cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = dir.into();
+        self
+    }
+
+    pub fn component_repository_hint(mut self, hint: impl Into<String>) -> Self {
+        self.component_repository_hint = Some(hint.into());
+        self
+    }
+
+    pub fn component_trust_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.component_trust_store = Some(path.into());
+        self
+    }
+
+    pub fn build(self) -> VerifyOptions {
+        VerifyOptions {
+            cache_dir: self.cache_dir,
+            component_repository_hint: self.component_repository_hint,
+            component_trust_store: self.component_trust_store,
         }
     }
 }
@@ -238,7 +297,7 @@ impl WasmVerificationComponent {
         let mut cached_components = self
             .loaded_components
             .write()
-            .map_err(|_| anyhow!("component cache lock poisoned"))?;
+            .map_err(|_| Error::Internal("component cache lock poisoned".to_string()))?;
 
         Ok(cached_components
             .entry(component_hash)
@@ -266,23 +325,6 @@ impl WasmVerificationComponent {
             expected_report_data,
             expected_init_data_hash,
             &execution_policy,
-            options,
-        )
-    }
-
-    pub fn verify_loaded_component_with_expected_data(
-        &self,
-        component: &LoadedWasmComponent,
-        evidence_bytes: &[u8],
-        expected_report_data: Option<&[u8]>,
-        expected_init_data_hash: Option<&[u8]>,
-        options: &VerifyOptions,
-    ) -> Result<Value> {
-        self.verify_loaded_component(
-            component,
-            evidence_bytes,
-            expected_report_data,
-            expected_init_data_hash,
             options,
         )
     }
@@ -344,7 +386,7 @@ impl WasmVerificationComponent {
         let value: Value =
             serde_json::from_str(&out).context("component returned non-JSON output")?;
         if let Some(err) = value.get("error") {
-            return Err(anyhow!("attestation verification failed: {err}"));
+            return Err(Error::VerificationFailed(err.to_string()));
         }
 
         Ok(add_verifier_component_claims(
@@ -420,7 +462,7 @@ fn default_compile_cache_config_path() -> Result<PathBuf> {
         .join(DEFAULT_COMPILED_COMPONENT_CACHE_CONFIG))
 }
 
-fn ensure_default_compile_cache_config() -> Result<PathBuf> {
+fn ensure_default_compile_cache_config() -> anyhow::Result<PathBuf> {
     let cache_dir = default_compile_cache_dir()?;
     std::fs::create_dir_all(&cache_dir)
         .with_context(|| format!("create {}", cache_dir.display()))?;
@@ -458,7 +500,7 @@ fn create_preloaded_bindings(
     let instance_pre = linker
         .instantiate_pre(component)
         .context("create instance pre for verifier component")?;
-    VerifierPre::new(instance_pre).context("create typed verifier pre bindings")
+    Ok(VerifierPre::new(instance_pre).context("create typed verifier pre bindings")?)
 }
 
 fn hash_component(component_bytes: &[u8]) -> [u8; 32] {
@@ -537,7 +579,7 @@ fn transform_trustmee_claims(input_claims: Value) -> Result<Value> {
 fn remove_required_string_claim(
     claims_map: &mut Map<String, Value>,
     claim_name: &str,
-) -> Result<String> {
+) -> anyhow::Result<String> {
     match claims_map.remove(claim_name) {
         Some(Value::String(value)) => Ok(value),
         Some(_) => bail!("trustmee claim `{claim_name}` must be a string"),
@@ -548,7 +590,7 @@ fn remove_required_string_claim(
 fn remove_optional_string_claim(
     claims_map: &mut Map<String, Value>,
     claim_name: &str,
-) -> Result<Option<String>> {
+) -> anyhow::Result<Option<String>> {
     match claims_map.remove(claim_name) {
         Some(Value::String(value)) => Ok(Some(value)),
         Some(_) => bail!("trustmee claim `{claim_name}` must be a string"),
