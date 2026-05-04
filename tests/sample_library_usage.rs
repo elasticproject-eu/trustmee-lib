@@ -71,7 +71,6 @@ fn sample_library_usage_with_snp_json_evidence() -> Result<(), Box<dyn std::erro
     let verifier = WasmVerificationComponent::new()?;
     let options = VerifyOptions {
         cache_dir: project_root.join(".wasm-verification-component-sample-test-cache"),
-        pccs_url: None,
         component_repository_hint: None,
         component_trust_store: None,
     };
@@ -123,7 +122,6 @@ fn sample_library_usage_with_snp_json_evidence_and_host_crypto_component(
     let verifier = WasmVerificationComponent::new()?;
     let options = VerifyOptions {
         cache_dir: project_root.join(".wasm-verification-component-sample-host-crypto-cache"),
-        pccs_url: None,
         component_repository_hint: None,
         component_trust_store: None,
     };
@@ -184,7 +182,6 @@ fn sample_library_usage_with_sample_signed_snp_component_and_trust_store(
     let verifier = WasmVerificationComponent::new()?;
     let options = VerifyOptions {
         cache_dir: project_root.join(".wasm-verification-component-sample-signed-cache"),
-        pccs_url: None,
         component_repository_hint: None,
         component_trust_store: Some(trust_store_path),
     };
@@ -232,7 +229,6 @@ fn sample_library_usage_with_tdx_quote() -> Result<(), Box<dyn std::error::Error
     let verifier = WasmVerificationComponent::new()?;
     let options = VerifyOptions {
         cache_dir: project_root.join(".wasm-verification-component-sample-tdx-cache"),
-        pccs_url: std::env::var("WASM_VERIFICATION_COMPONENT_PCCS_URL").ok(),
         component_repository_hint: None,
         component_trust_store: None,
     };

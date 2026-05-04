@@ -52,7 +52,6 @@ const VERIFIER_COMPONENT_SIGNATURE_PUBLIC_KEY_CLAIM: &str =
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
     pub cache_dir: PathBuf,
-    pub pccs_url: Option<String>,
     pub component_repository_hint: Option<String>,
     pub component_trust_store: Option<PathBuf>,
 }
@@ -61,7 +60,6 @@ impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
             cache_dir: default_cache_dir(),
-            pccs_url: None,
             component_repository_hint: None,
             component_trust_store: None,
         }
@@ -331,9 +329,6 @@ impl WasmVerificationComponent {
             None => exports::trustee::verifier::verifier_interface::OptionalData::NotProvided,
         };
 
-        let verifier_input =
-            add_pccs_url_to_verifier_input(verifier_input, options.pccs_url.as_deref())
-                .context("attach optional pccs_url to verifier input")?;
         let verifier_input = to_wit_verifier_input(verifier_input);
 
         let out = verifier
@@ -567,30 +562,6 @@ fn cache_trace_enabled() -> bool {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
         })
         .unwrap_or(false)
-}
-
-fn add_pccs_url_to_verifier_input(
-    mut verifier_input: ComponentVerifierInput,
-    pccs_url: Option<&str>,
-) -> Result<ComponentVerifierInput> {
-    let Some(pccs_url) = pccs_url else {
-        return Ok(verifier_input);
-    };
-
-    let mut value: Value = match serde_json::from_slice(&verifier_input.evidence) {
-        Ok(value) => value,
-        Err(_) => return Ok(verifier_input),
-    };
-
-    match value {
-        Value::Object(ref mut map) => {
-            map.insert("pccs_url".to_string(), Value::String(pccs_url.to_string()));
-            verifier_input.evidence =
-                serde_json::to_vec(&value).context("serialize evidence with pccs_url")?;
-            Ok(verifier_input)
-        }
-        _ => Ok(verifier_input),
-    }
 }
 
 fn legacy_verifier_input(evidence_bytes: &[u8]) -> ComponentVerifierInput {

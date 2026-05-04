@@ -23,10 +23,6 @@ struct Args {
     #[arg(long, default_value = ".wasm-verification-component-cache")]
     cache_dir: PathBuf,
 
-    /// Optional PCCS URL used by TDX verifier components
-    #[arg(long)]
-    pccs_url: Option<String>,
-
     /// Optional OCI repository override used to fetch verifier components by component_id
     #[arg(long)]
     component_repository_hint: Option<String>,
@@ -46,7 +42,6 @@ fn main() -> Result<()> {
 
     let options = VerifyOptions {
         cache_dir: args.cache_dir,
-        pccs_url: args.pccs_url,
         component_repository_hint: args.component_repository_hint,
         component_trust_store: args.component_trust_store,
     };

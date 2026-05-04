@@ -103,7 +103,6 @@ fn tdx_quote_bytes() -> Vec<u8> {
 fn default_options() -> VerifyOptions {
     VerifyOptions {
         cache_dir: unique_test_dir("trustmee-cmw-cache-default"),
-        pccs_url: None,
         component_repository_hint: None,
         component_trust_store: None,
     }
