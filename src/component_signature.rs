@@ -39,7 +39,7 @@ impl ExecutionPolicy {
     pub(crate) fn unsigned_default() -> Self {
         Self {
             fuel: DEFAULT_UNSIGNED_COMPONENT_FUEL,
-            network_allowed,
+            network_allowed: false,
             verifier_component_signature_public_key: None,
         }
     }

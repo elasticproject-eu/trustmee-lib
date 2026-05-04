@@ -352,17 +352,12 @@ impl WasmVerificationComponent {
             return Err(anyhow!("attestation verification failed: {err}"));
         }
 
-        let mut value = add_verifier_component_claims(
+        Ok(add_verifier_component_claims(
             value,
-            component_claim_hash,
+            &component.inner.component_claim_hash,
             execution_policy
                 .verifier_component_signature_public_key
                 .as_deref(),
-        );
-
-        Ok(add_verifier_component_hash_claim(
-            value,
-            &component.inner.component_hash,
         ))
     }
 
@@ -872,6 +867,7 @@ mod tests {
         assert_eq!(
             transformed,
             json!({
+                "eat_profile": "https://trustmee.invalid/eat/verification-result",
                 "report_data": "abcdef",
                 "init_data": "fedcba",
                 "tee_type": "snp",
