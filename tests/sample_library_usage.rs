@@ -37,8 +37,8 @@ fn assert_snp_hex_claims(result: &serde_json::Value) {
     hex::decode(init_data).expect("init_data should decode as hex");
 }
 
-fn assert_claims_type(result: &serde_json::Value, expected: &str) {
-    assert_eq!(result["claims_type"].as_str(), Some(expected));
+fn assert_tee_type(result: &serde_json::Value, expected: &str) {
+    assert_eq!(result["tee_type"].as_str(), Some(expected));
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn sample_library_usage_with_snp_json_evidence() -> Result<(), Box<dyn std::erro
 
     assert_eq!(result["reported_tcb_snp"], 23);
     assert_eq!(result["reported_tcb_bootloader"], 10);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_eq!(
         result["verifier_component_sha256"].as_str(),
         Some(expected_hash.as_str())
@@ -125,7 +125,7 @@ fn sample_library_usage_with_snp_json_evidence_and_host_crypto_component(
 
     assert_eq!(result["reported_tcb_snp"], 23);
     assert_eq!(result["reported_tcb_bootloader"], 10);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_eq!(
         result["verifier_component_sha256"].as_str(),
         Some(expected_hash.as_str())
@@ -185,7 +185,7 @@ fn sample_library_usage_with_sample_signed_snp_component_and_trust_store(
 
     assert_eq!(result["reported_tcb_snp"], 23);
     assert_eq!(result["reported_tcb_bootloader"], 10);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_eq!(
         result["verifier_component_sha256"].as_str(),
         Some(expected_hash.as_str())
@@ -225,7 +225,7 @@ fn sample_library_usage_with_tdx_quote() -> Result<(), Box<dyn std::error::Error
         expected_component_hash(&project_root.join("test_data/tdx_verifier_component.wasm"))?;
 
     assert!(result.get("quote").is_some(), "quote claim must be present");
-    assert_claims_type(&result, "tdx");
+    assert_tee_type(&result, "tdx");
     assert_eq!(
         result["verifier_component_sha256"].as_str(),
         Some(expected_hash.as_str())

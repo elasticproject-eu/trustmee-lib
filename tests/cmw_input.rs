@@ -180,8 +180,8 @@ fn assert_component_hash(result: &serde_json::Value, component_bytes: &[u8]) {
     );
 }
 
-fn assert_claims_type(result: &serde_json::Value, expected: &str) {
-    assert_eq!(result["claims_type"].as_str(), Some(expected));
+fn assert_tee_type(result: &serde_json::Value, expected: &str) {
+    assert_eq!(result["tee_type"].as_str(), Some(expected));
 }
 
 fn assert_output_eat_profile(result: &serde_json::Value) {
@@ -489,7 +489,7 @@ fn verify_json_cmw_with_stapled_component_and_snp_collateral(
 
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &default_options())?;
     assert_snp_basic_claims(&result);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_component_hash(&result, &component_bytes);
     Ok(())
 }
@@ -524,7 +524,7 @@ fn verify_json_cmw_with_stapled_plain_snp_component_and_snp_collateral(
 
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &default_options())?;
     assert_snp_basic_claims(&result);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_component_hash(&result, &component_bytes);
     Ok(())
 }
@@ -559,7 +559,7 @@ fn verify_cbor_cmw_with_stapled_component_and_snp_collateral(
 
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &default_options())?;
     assert_snp_basic_claims(&result);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_component_hash(&result, &component_bytes);
     Ok(())
 }
@@ -591,7 +591,7 @@ fn verify_json_cmw_with_stapled_tdx_component_and_quote() -> Result<(), Box<dyn 
         claims(&result).get("quote").is_some(),
         "quote claim must be present"
     );
-    assert_claims_type(&result, "tdx");
+    assert_tee_type(&result, "tdx");
     assert_component_hash(&result, &component_bytes);
     assert!(
         claims(&result)
@@ -629,7 +629,7 @@ fn verify_cmw_fetches_component_from_oci_hint() -> Result<(), Box<dyn std::error
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &options)?;
 
     assert_snp_basic_claims(&result);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_component_hash(&result, &component_bytes);
     Ok(())
 }
@@ -957,7 +957,7 @@ fn verify_cmw_accepts_signed_component_with_trusted_signer_policy(
 
     let result = verifier.verify_cmw_bytes(&cmw, None, None, &options)?;
     assert_snp_basic_claims(&result);
-    assert_claims_type(&result, "snp");
+    assert_tee_type(&result, "snp");
     assert_component_hash(&result, &signed_component_bytes);
     Ok(())
 }
@@ -1171,7 +1171,7 @@ fn verify_bytes_keeps_legacy_behavior_without_trust_store_and_accepts_trust_stor
         None,
         &default_options(),
     )?;
-    assert_claims_type(&legacy_result, "snp");
+    assert_tee_type(&legacy_result, "snp");
     assert_eq!(legacy_result["reported_tcb_snp"], 23);
 
     let mut options = default_options();
@@ -1189,7 +1189,7 @@ fn verify_bytes_keeps_legacy_behavior_without_trust_store_and_accepts_trust_stor
         None,
         &options,
     )?;
-    assert_claims_type(&trusted_result, "snp");
+    assert_tee_type(&trusted_result, "snp");
     assert_eq!(trusted_result["reported_tcb_snp"], 23);
     assert_component_hash(&trusted_result, &signed_component_bytes);
 

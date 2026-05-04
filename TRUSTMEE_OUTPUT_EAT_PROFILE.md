@@ -29,7 +29,7 @@ for this output profile.
 - Required: yes
 - Value: exactly `https://trustmee.invalid/eat/verification-result`
 
-### `claims_type`
+### `tee_type`
 
 - Type: text string
 - Required: yes
@@ -71,7 +71,7 @@ Examples:
 ```json
 {
   "eat_profile": "https://trustmee.invalid/eat/verification-result",
-  "claims_type": "snp",
+  "tee_type": "snp",
   "claims": {
     "measurement": "<verifier-specific value>",
     "reported_tcb_snp": 23
@@ -87,7 +87,7 @@ Examples:
 A TrustMee output-profile result is valid for this library contract only if all
 of the following hold:
 - `eat_profile` is present and exactly matches the TrustMee output profile identifier.
-- `claims_type` is present and is a string.
+- `tee_type` is present and is a string.
 - `claims` is present and is a JSON object.
 - `verifier_component_sha256` is present and is a lowercase hex SHA-256 digest string.
 

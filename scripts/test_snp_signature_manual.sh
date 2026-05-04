@@ -40,7 +40,7 @@ run_success_case() {
   local output
   output="$("$BINARY_PATH" "$@" --cache-dir "$cache_dir" --compact)"
   echo "$output"
-  echo "$output" | grep -q '"claims_type":"snp"'
+  echo "$output" | grep -q '"tee_type":"snp"'
 }
 
 echo

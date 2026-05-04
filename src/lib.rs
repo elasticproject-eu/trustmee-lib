@@ -42,7 +42,7 @@ wasmtime::component::bindgen!({
 const DEFAULT_CACHE_DIR: &str = ".wasm-verification-component-cache";
 const DEFAULT_COMPILED_COMPONENT_CACHE_SUBDIR: &str = "wasmtime-compiled-components";
 const DEFAULT_COMPILED_COMPONENT_CACHE_CONFIG: &str = "wasmtime-cache-config.toml";
-const CLAIMS_TYPE_CLAIM: &str = "claims_type";
+const TEE_TYPE_CLAIM: &str = "tee_type";
 const TRUSTMEE_CLAIMS_KEY: &str = "claims";
 const VERIFIER_COMPONENT_SHA256_CLAIM: &str = "verifier_component_sha256";
 
@@ -479,7 +479,7 @@ fn transform_trustmee_claims(input_claims: Value) -> Result<Value> {
 
     let init_data = claims_map.remove("init_data");
     let report_data = claims_map.remove("report_data");
-    let claims_type = remove_required_string_claim(&mut claims_map, CLAIMS_TYPE_CLAIM)?;
+    let tee_type = remove_required_string_claim(&mut claims_map, TEE_TYPE_CLAIM)?;
     let verifier_component_sha256 =
         remove_required_string_claim(&mut claims_map, VERIFIER_COMPONENT_SHA256_CLAIM)?;
 
@@ -494,7 +494,7 @@ fn transform_trustmee_claims(input_claims: Value) -> Result<Value> {
     if let Some(report_data) = report_data {
         trustmee_claims.insert("report_data".to_string(), report_data);
     }
-    trustmee_claims.insert(CLAIMS_TYPE_CLAIM.to_string(), Value::String(claims_type));
+    trustmee_claims.insert(TEE_TYPE_CLAIM.to_string(), Value::String(tee_type));
     trustmee_claims.insert(TRUSTMEE_CLAIMS_KEY.to_string(), Value::Object(claims_map));
     trustmee_claims.insert(
         VERIFIER_COMPONENT_SHA256_CLAIM.to_string(),
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn test_transform_trustmee_claims() {
         let transformed = transform_trustmee_claims(json!({
-            "claims_type": "snp",
+            "tee_type": "snp",
             "report_data": "abcdef",
             "init_data": "fedcba",
             "measurement": "012345",
@@ -822,7 +822,7 @@ mod tests {
             json!({
                 "report_data": "abcdef",
                 "init_data": "fedcba",
-                "claims_type": "snp",
+                "tee_type": "snp",
                 "claims": {
                     "measurement": "012345",
                     "reported_tcb_snp": 23
@@ -833,15 +833,15 @@ mod tests {
     }
 
     #[test]
-    fn test_transform_trustmee_claims_requires_claims_type() {
+    fn test_transform_trustmee_claims_requires_tee_type() {
         let err = transform_trustmee_claims(json!({
             "measurement": "012345",
             "verifier_component_sha256": "deadbeef"
         }))
-        .expect_err("claims_type should be required");
+        .expect_err("tee_type should be required");
 
         assert!(
-            format!("{err:#}").contains("claims_type"),
+            format!("{err:#}").contains("tee_type"),
             "unexpected error: {err:#}"
         );
     }
