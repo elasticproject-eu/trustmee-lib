@@ -2,7 +2,7 @@
 name = "wasm-verification-component"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal evidence-only attestation verifier host for Trustee verifier components"
+description = "TrustMee attestation verifier library"
 license = "Apache-2.0"
 
 [dependencies]
