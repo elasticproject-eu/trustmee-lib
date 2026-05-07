@@ -919,6 +919,230 @@ fn verify_cmw_prefers_loaded_component_over_stapled_component(
     Ok(())
 }
 
+fn create_versioned_oci_file_store(
+    package: &WasmPkgPackageRef,
+    version: &WasmPkgVersion,
+    wasm_bytes: Vec<u8>,
+) -> String {
+    let repo_root = unique_test_dir("trustmee-versioned-oci-store");
+    let publish_input = repo_root.join("publish-input.wasm");
+    fs::write(&publish_input, wasm_bytes).expect("write publish input");
+
+    let url = format!(
+        "file://{root}/{namespace}/{name}",
+        root = repo_root.display(),
+        namespace = package.namespace(),
+        name = package.name(),
+    );
+    let publish_root = repo_root.display().to_string();
+    let package_clone = package.clone();
+    let version_clone = version.clone();
+
+    run_async(async move {
+        let config = WasmPkgConfig::from_toml(&format!(
+            r#"
+[package_registry_overrides]
+"{package}" = "local.trustmee.test"
+
+[registry."local.trustmee.test"]
+type = "local"
+[registry."local.trustmee.test".local]
+root = "{root}"
+"#,
+            package = package_clone,
+            root = publish_root,
+        ))
+        .expect("build local wasm_pkg_client config");
+        let client = WasmPkgClient::new(config);
+        client
+            .publish_release_file(
+                &publish_input,
+                WasmPkgPublishOpts {
+                    package: Some((package_clone, version_clone)),
+                    registry: Some("local.trustmee.test".parse().expect("parse registry")),
+                },
+            )
+            .await
+            .expect("publish local versioned test component");
+    });
+
+    url
+}
+
+fn republish_versioned_oci_file_store(
+    base_url: &str,
+    package: &WasmPkgPackageRef,
+    version: &WasmPkgVersion,
+    wasm_bytes: Vec<u8>,
+) {
+    let repo_root_str = base_url
+        .strip_prefix("file://")
+        .expect("file:// URL")
+        .strip_suffix(&format!("/{}/{}", package.namespace(), package.name()))
+        .expect("URL ends with /<namespace>/<name>")
+        .to_string();
+    let publish_input = PathBuf::from(&repo_root_str).join("publish-input.wasm");
+    fs::write(&publish_input, wasm_bytes).expect("write publish input");
+    let package_clone = package.clone();
+    let version_clone = version.clone();
+
+    run_async(async move {
+        let config = WasmPkgConfig::from_toml(&format!(
+            r#"
+[package_registry_overrides]
+"{package}" = "local.trustmee.test"
+
+[registry."local.trustmee.test"]
+type = "local"
+[registry."local.trustmee.test".local]
+root = "{root}"
+"#,
+            package = package_clone,
+            root = repo_root_str,
+        ))
+        .expect("build local wasm_pkg_client config");
+        let client = WasmPkgClient::new(config);
+        client
+            .publish_release_file(
+                &publish_input,
+                WasmPkgPublishOpts {
+                    package: Some((package_clone, version_clone)),
+                    registry: Some("local.trustmee.test".parse().expect("parse registry")),
+                },
+            )
+            .await
+            .expect("republish local versioned test component");
+    });
+}
+
+#[test]
+fn verify_cmw_with_oci_url_component_id_fetches_from_locator(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let verifier = WasmVerificationComponent::new()?;
+    let component_bytes = host_crypto_component_bytes();
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let package = test_registry_package();
+    let version: WasmPkgVersion = "1.2.3".parse().expect("parse version");
+    let base_url = create_versioned_oci_file_store(&package, &version, component_bytes.clone());
+    let locator_id = format!("{base_url}:{version}");
+
+    let cmw = build_json_cmw(
+        &locator_id,
+        &report_bytes,
+        "application/octet-stream",
+        vec![(
+            "snp-collateral",
+            SNP_COLLATERAL_MEDIA_TYPE,
+            collateral_bytes,
+            CMW_INDICATOR_ENDORSEMENT,
+        )],
+    );
+
+    let mut options = default_options();
+    options.cache_dir = unique_test_dir("trustmee-cmw-cache-oci-url");
+    let result = verifier.verify_cmw_bytes(&cmw, None, None, &options)?;
+
+    assert_snp_basic_claims(&result);
+    assert_tee_type(&result, "snp");
+    assert_component_hash(&result, &component_bytes);
+    assert_no_component_signature_public_key(&result);
+    Ok(())
+}
+
+#[test]
+fn verify_cmw_oci_url_disk_cache_invalidates_when_upstream_content_changes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let verifier = WasmVerificationComponent::new()?;
+
+    // Two distinct verifier components. We'll publish the first under a tag,
+    // verify, then republish the second under the *same* tag to mimic a
+    // floating tag being moved. The verifier must pick up the new content.
+    let first_component_bytes = host_crypto_component_bytes();
+    let second_component_bytes = plain_snp_component_bytes();
+    let (first_report_bytes, first_collateral_bytes) = snp_report_and_collateral();
+    let second_report_bytes = first_report_bytes.clone();
+    let second_collateral_bytes = first_collateral_bytes.clone();
+
+    let package = test_registry_package();
+    let version: WasmPkgVersion = "0.1.0".parse().expect("parse version");
+    let base_url =
+        create_versioned_oci_file_store(&package, &version, first_component_bytes.clone());
+    let locator_id = format!("{base_url}:{version}");
+
+    let mut options = default_options();
+    options.cache_dir = unique_test_dir("trustmee-cmw-cache-oci-url-invalidation");
+
+    let first_cmw = build_json_cmw(
+        &locator_id,
+        &first_report_bytes,
+        "application/octet-stream",
+        vec![(
+            "snp-collateral",
+            SNP_COLLATERAL_MEDIA_TYPE,
+            first_collateral_bytes,
+            CMW_INDICATOR_ENDORSEMENT,
+        )],
+    );
+    let first_result = verifier.verify_cmw_bytes(&first_cmw, None, None, &options)?;
+    assert_component_hash(&first_result, &first_component_bytes);
+
+    // Move the tag to point at different bytes, mimicking a registry-side update.
+    republish_versioned_oci_file_store(&base_url, &package, &version, second_component_bytes.clone());
+
+    let second_cmw = build_json_cmw(
+        &locator_id,
+        &second_report_bytes,
+        "application/octet-stream",
+        vec![(
+            "snp-collateral",
+            SNP_COLLATERAL_MEDIA_TYPE,
+            second_collateral_bytes,
+            CMW_INDICATOR_ENDORSEMENT,
+        )],
+    );
+    let second_result = verifier.verify_cmw_bytes(&second_cmw, None, None, &options)?;
+    assert_component_hash(&second_result, &second_component_bytes);
+    Ok(())
+}
+
+#[test]
+fn verify_cmw_oci_url_rejects_stapled_component() {
+    let verifier = WasmVerificationComponent::new().expect("create verifier");
+    let component_bytes = host_crypto_component_bytes();
+    let (report_bytes, collateral_bytes) = snp_report_and_collateral();
+
+    let cmw = build_json_cmw(
+        "oci://registry.example.invalid/trustmee/verifier-components:1.0.0",
+        &report_bytes,
+        "application/octet-stream",
+        vec![
+            (
+                "verifier",
+                "application/wasm",
+                component_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+            (
+                "snp-collateral",
+                SNP_COLLATERAL_MEDIA_TYPE,
+                collateral_bytes,
+                CMW_INDICATOR_ENDORSEMENT,
+            ),
+        ],
+    );
+
+    let mut options = default_options();
+    options.cache_dir = unique_test_dir("trustmee-cmw-cache-oci-url-staple");
+    let err = verifier
+        .verify_cmw_bytes(&cmw, None, None, &options)
+        .expect_err("stapling under URL component_id must fail");
+    assert!(
+        format!("{err:#}").contains("stapled `application/wasm` endorsements are not allowed"),
+        "unexpected error: {err:#}"
+    );
+}
+
 #[test]
 fn verify_cmw_returns_missing_wasm_component_error() {
     let verifier = WasmVerificationComponent::new().expect("create verifier");

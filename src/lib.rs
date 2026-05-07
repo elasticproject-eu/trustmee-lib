@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, RwLock},
     time::SystemTime,
 };
-use trustmee_input::{ComponentVerifierInput, ParsedCmwInput};
+use trustmee_input::{ComponentIdentifier, ComponentVerifierInput, ParsedCmwInput};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::WasiCtxView;
@@ -203,16 +203,17 @@ impl WasmVerificationComponent {
         std::fs::create_dir_all(&options.cache_dir)
             .with_context(|| format!("create {}", options.cache_dir.display()))?;
 
+        let id_label = component_id.as_str();
         let component = match self.get_cached_component_for_component_id(&component_id)? {
             Some(component) => {
                 if cache_trace_enabled() {
-                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY HIT for `{component_id}`");
+                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY HIT for `{id_label}`");
                 }
                 component
             }
             None => {
                 if cache_trace_enabled() {
-                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY MISS for `{component_id}`");
+                    eprintln!("WVC verify_cmw_bytes: COMPILED MEMORY MISS for `{id_label}`");
                 }
                 let component_bytes = trustmee_input::resolve_component_bytes(
                     &component_id,
@@ -436,11 +437,17 @@ impl WasmVerificationComponent {
 
     fn get_cached_component_for_component_id(
         &self,
-        component_id: &str,
+        component_id: &ComponentIdentifier,
     ) -> Result<Option<LoadedWasmComponent>> {
-        let component_hash = trustmee_input::component_hash_for_id(component_id)
-            .with_context(|| format!("decode component_id `{component_id}`"))?;
-        self.get_cached_component(&component_hash)
+        match component_id {
+            ComponentIdentifier::Hash(component_hash) => self.get_cached_component(component_hash),
+            // URL-form ids can't short-circuit by component_id alone: the same
+            // URL may resolve to different bytes over time. Force the
+            // resolver to run so it can probe the registry, decide whether the
+            // disk cache is fresh, and populate the in-memory cache from the
+            // resulting content hash.
+            ComponentIdentifier::Locator(_) => Ok(None),
+        }
     }
 }
 

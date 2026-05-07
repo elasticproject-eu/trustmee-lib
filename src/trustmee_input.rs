@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ciborium::value::{Integer, Value as CborValue};
 use futures_util::TryStreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,6 +15,7 @@ use std::{
     future::Future,
     io::ErrorKind,
     path::PathBuf,
+    time::SystemTime,
 };
 use wasm_pkg_client::{
     oci::{client::ClientProtocol as WasmPkgClientProtocol, OciRegistryConfig},
@@ -39,6 +41,19 @@ const TRUSTMEE_CBOR_KEY_COMPONENT_ID: u64 = 65537;
 const TRUSTMEE_CBOR_KEY_EVIDENCE_TYPE: u64 = 65538;
 const TRUSTMEE_CBOR_KEY_EVIDENCE: u64 = 65539;
 const COMPONENT_CACHE_SUBDIR: &str = "components";
+const COMPONENT_BY_URL_SUBDIR: &str = "by-url";
+
+/// Schemes accepted in OCI URL component identifiers. Kept in sync with the
+/// matchers in [`parse_component_repository_base`] and the builder-side
+/// validator in `attestation-input-for-trustmee`.
+const COMPONENT_LOCATOR_SCHEMES: &[&str] = &[
+    "oci://",
+    "oci+http://",
+    "oci+https://",
+    "http://",
+    "https://",
+    "file://",
+];
 
 fn cache_trace_enabled() -> bool {
     std::env::var("TRUSTMEE_CACHE_TRACE")
@@ -62,9 +77,60 @@ pub(crate) struct ComponentVerifierInput {
     pub(crate) endorsements: Vec<ComponentEndorsement>,
 }
 
+/// Two ways the input EAT can identify the verifier component:
+///
+/// * `Hash` — content-addressed `component-<sha256-hex>`. Self-verifying:
+///   fetched/stapled bytes must hash to this digest. Immutable.
+/// * `Locator` — an OCI/HTTP/file URL pointing at the component artifact.
+///   The URL string can outlive the bytes behind it (registries can move tags
+///   or rebuild blobs); freshness is enforced by probing the manifest digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ComponentIdentifier {
+    Hash([u8; 32]),
+    Locator(String),
+}
+
+impl ComponentIdentifier {
+    pub(crate) fn parse(component_id: &str) -> Result<Self> {
+        if let Some(digest) = component_id.strip_prefix(COMPONENT_ID_PREFIX) {
+            if digest.len() != 64
+                || !digest
+                    .chars()
+                    .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+            {
+                bail!("component_id must contain a lowercase SHA-256 digest");
+            }
+            let mut hash = [0u8; 32];
+            hex::decode_to_slice(digest, &mut hash).context("decode component_id digest")?;
+            return Ok(Self::Hash(hash));
+        }
+
+        if COMPONENT_LOCATOR_SCHEMES
+            .iter()
+            .any(|scheme| component_id.starts_with(scheme))
+        {
+            return Ok(Self::Locator(component_id.to_string()));
+        }
+
+        bail!(
+            "component_id must be either `{COMPONENT_ID_PREFIX}<sha256-hex>` or a URL with one of: {schemes:?}",
+            schemes = COMPONENT_LOCATOR_SCHEMES,
+        )
+    }
+
+    /// Returns a stable string form suitable for logging and (for the URL
+    /// case) for hashing into a cache key.
+    pub(crate) fn as_str(&self) -> String {
+        match self {
+            Self::Hash(hash) => format!("{COMPONENT_ID_PREFIX}{}", hex::encode(hash)),
+            Self::Locator(url) => url.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedCmwInput {
-    pub(crate) component_id: String,
+    pub(crate) component_id: ComponentIdentifier,
     pub(crate) stapled_component_records: Vec<StapledComponentRecord>,
     pub(crate) verifier_input: ComponentVerifierInput,
 }
@@ -91,7 +157,7 @@ struct CmwRecord {
 
 #[derive(Clone, Debug)]
 struct TrustMeeEat {
-    component_id: String,
+    component_id: ComponentIdentifier,
     evidence: Vec<u8>,
     evidence_media_type: String,
 }
@@ -176,17 +242,6 @@ pub(crate) fn component_id_for_bytes(bytes: &[u8]) -> String {
         "{COMPONENT_ID_PREFIX}{}",
         hex::encode(Sha256::digest(bytes))
     )
-}
-
-pub(crate) fn component_hash_for_id(component_id: &str) -> Result<[u8; 32]> {
-    validate_component_id(component_id)?;
-
-    let digest = component_id
-        .strip_prefix(COMPONENT_ID_PREFIX)
-        .ok_or_else(|| anyhow!("component_id must start with `{COMPONENT_ID_PREFIX}`"))?;
-    let mut component_hash = [0u8; 32];
-    hex::decode_to_slice(digest, &mut component_hash).context("decode component_id digest")?;
-    Ok(component_hash)
 }
 
 fn parse_cmw_collection(bytes: &[u8]) -> Result<CmwCollection> {
@@ -376,8 +431,7 @@ fn parse_json_trustmee_eat(bytes: &[u8]) -> Result<TrustMeeEat> {
         bail!("unsupported EAT payload profile `{eat_profile}`; expected `{TRUSTMEE_EAT_PROFILE}`");
     }
 
-    let component_id = json_required_str(object, "component_id")?.to_string();
-    validate_component_id(&component_id)?;
+    let component_id = ComponentIdentifier::parse(json_required_str(object, "component_id")?)?;
 
     let evidence_media_type = json_required_str(object, "evidence_type")?.to_string();
     let evidence = decode_base64url(json_required_str(object, "evidence")?)
@@ -438,9 +492,9 @@ fn parse_cbor_trustmee_eat(bytes: &[u8]) -> Result<TrustMeeEat> {
             TRUSTMEE_EAT_PROFILE
         );
     }
-    let component_id =
-        component_id.ok_or_else(|| anyhow!("CBOR EAT payload must include `component_id`"))?;
-    validate_component_id(&component_id)?;
+    let component_id = component_id
+        .ok_or_else(|| anyhow!("CBOR EAT payload must include `component_id`"))?;
+    let component_id = ComponentIdentifier::parse(&component_id)?;
     let evidence_type =
         evidence_type.ok_or_else(|| anyhow!("CBOR EAT payload must include `evidence_type`"))?;
     let evidence = evidence.ok_or_else(|| anyhow!("CBOR EAT payload must include `evidence`"))?;
@@ -516,20 +570,6 @@ fn integer_to_u64(value: Integer) -> Result<u64> {
         .map_err(|_| anyhow!("expected a non-negative integer value"))
 }
 
-fn validate_component_id(component_id: &str) -> Result<()> {
-    let digest = component_id
-        .strip_prefix(COMPONENT_ID_PREFIX)
-        .ok_or_else(|| anyhow!("component_id must start with `{COMPONENT_ID_PREFIX}`"))?;
-    if digest.len() != 64
-        || !digest
-            .chars()
-            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
-    {
-        bail!("component_id must contain a lowercase SHA-256 digest");
-    }
-    Ok(())
-}
-
 fn split_component_endorsements(
     endorsement_records: Vec<CmwRecord>,
 ) -> Result<(Vec<StapledComponentRecord>, Vec<ComponentEndorsement>)> {
@@ -559,35 +599,90 @@ fn split_component_endorsements(
 }
 
 pub(crate) fn resolve_component_bytes(
-    component_id: &str,
+    component_id: &ComponentIdentifier,
     stapled_component_records: Vec<StapledComponentRecord>,
     options: &VerifyOptions,
 ) -> Result<Vec<u8>> {
+    match component_id {
+        ComponentIdentifier::Hash(hash) => {
+            resolve_hash_component_bytes(hash, stapled_component_records, options)
+        }
+        ComponentIdentifier::Locator(url) => {
+            if !stapled_component_records.is_empty() {
+                bail!(
+                    "stapled `application/wasm` endorsements are not allowed when `component_id` is an OCI URL (`{url}`); use the hash form (`component-<sha256-hex>`) if you need to staple bytes"
+                );
+            }
+            resolve_locator_component_bytes(url, options)
+        }
+    }
+}
+
+fn resolve_hash_component_bytes(
+    hash: &[u8; 32],
+    stapled_component_records: Vec<StapledComponentRecord>,
+    options: &VerifyOptions,
+) -> Result<Vec<u8>> {
+    let component_id = format!("{COMPONENT_ID_PREFIX}{}", hex::encode(hash));
+
     if let Some(component_bytes) =
-        resolve_stapled_component(component_id, stapled_component_records)?
+        resolve_stapled_component(&component_id, stapled_component_records)?
     {
         if cache_trace_enabled() {
             eprintln!("CMW component source: STAPLED component for `{component_id}`");
         }
-        cache_component_bytes(component_id, &component_bytes, options)?;
+        cache_hash_component_bytes(&component_id, &component_bytes, options)?;
         return Ok(component_bytes);
     }
 
-    if let Some(component_bytes) = load_component_from_cache(component_id, options)? {
+    if let Some(component_bytes) = load_hash_component_from_cache(&component_id, options)? {
         return Ok(component_bytes);
     }
 
-    let component_bytes = fetch_component_from_oci(component_id, options.component_repository_hint.as_deref())
-        .with_context(|| {
-            format!(
-                "missing wasm component for `{component_id}`: no matching local cache entry and no stapled `application/wasm` endorsement"
-            )
-        })?;
+    let component_bytes =
+        fetch_hash_component_from_oci(&component_id, hash, options.component_repository_hint.as_deref())
+            .with_context(|| {
+                format!(
+                    "missing wasm component for `{component_id}`: no matching local cache entry and no stapled `application/wasm` endorsement"
+                )
+            })?;
     if cache_trace_enabled() {
         eprintln!("CMW component source: OCI fetch for `{component_id}`");
     }
-    cache_component_bytes(component_id, &component_bytes, options)?;
+    cache_hash_component_bytes(&component_id, &component_bytes, options)?;
     Ok(component_bytes)
+}
+
+fn resolve_locator_component_bytes(url: &str, options: &VerifyOptions) -> Result<Vec<u8>> {
+    let (repository, version_spec) =
+        parse_component_locator(url).with_context(|| format!("parse OCI component URL `{url}`"))?;
+
+    // Probe upstream to find the resolved version + content digest. This is
+    // the cheap "has it changed?" check that lets us trust the disk cache.
+    let probe = run_async_result(probe_component_release(repository.clone(), version_spec))
+        .with_context(|| format!("probe OCI release for `{url}`"))?;
+
+    if let Some(bytes) = read_locator_cache(url, &probe.content_digest, options)? {
+        if cache_trace_enabled() {
+            eprintln!(
+                "CMW component cache: DISK HIT for `{url}` at digest {}",
+                probe.content_digest
+            );
+        }
+        return Ok(bytes);
+    }
+
+    if cache_trace_enabled() {
+        eprintln!(
+            "CMW component source: OCI fetch for `{url}` at version {} digest {}",
+            probe.version, probe.content_digest
+        );
+    }
+    let bytes = run_async_result(fetch_component_bytes_via_wasm_pkg(repository, probe.version))
+        .with_context(|| format!("fetch OCI component for `{url}`"))?;
+
+    write_locator_cache(url, &probe.content_digest, &bytes, options)?;
+    Ok(bytes)
 }
 
 fn resolve_stapled_component(
@@ -616,15 +711,121 @@ fn component_cache_dir(options: &VerifyOptions) -> PathBuf {
     options.cache_dir.join(COMPONENT_CACHE_SUBDIR)
 }
 
-fn component_cache_path(component_id: &str, options: &VerifyOptions) -> PathBuf {
+fn hash_component_cache_path(component_id: &str, options: &VerifyOptions) -> PathBuf {
     component_cache_dir(options).join(format!("{component_id}.wasm"))
 }
 
-fn load_component_from_cache(
+fn locator_cache_dir(options: &VerifyOptions) -> PathBuf {
+    component_cache_dir(options).join(COMPONENT_BY_URL_SUBDIR)
+}
+
+fn locator_cache_key(url: &str) -> String {
+    hex::encode(Sha256::digest(url.as_bytes()))
+}
+
+fn locator_index_path(url: &str, options: &VerifyOptions) -> PathBuf {
+    locator_cache_dir(options).join(format!("{}.index.json", locator_cache_key(url)))
+}
+
+fn locator_blob_path(url: &str, content_sha256: &str, options: &VerifyOptions) -> PathBuf {
+    locator_cache_dir(options).join(format!("{}.{content_sha256}.wasm", locator_cache_key(url)))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocatorCacheIndex {
+    url: String,
+    content_digest: String,
+    content_sha256: String,
+    fetched_at_unix_secs: u64,
+}
+
+fn read_locator_cache_index(url: &str, options: &VerifyOptions) -> Result<Option<LocatorCacheIndex>> {
+    let path = locator_index_path(url, options);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let index: LocatorCacheIndex = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", path.display()))?;
+    if index.url != url {
+        // Stale or collided index — discard it rather than serving the wrong blob.
+        return Ok(None);
+    }
+    Ok(Some(index))
+}
+
+fn read_locator_cache(
+    url: &str,
+    upstream_digest: &str,
+    options: &VerifyOptions,
+) -> Result<Option<Vec<u8>>> {
+    let Some(index) = read_locator_cache_index(url, options)? else {
+        return Ok(None);
+    };
+    if index.content_digest != upstream_digest {
+        if cache_trace_enabled() {
+            eprintln!(
+                "CMW component cache: STALE INDEX for `{url}` (cached={}, upstream={upstream_digest})",
+                index.content_digest
+            );
+        }
+        return Ok(None);
+    }
+    let blob_path = locator_blob_path(url, &index.content_sha256, options);
+    let bytes = match fs::read(&blob_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", blob_path.display())),
+    };
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != index.content_sha256 {
+        // Disk corruption or mismatched index/blob — refetch.
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn write_locator_cache(
+    url: &str,
+    upstream_digest: &str,
+    bytes: &[u8],
+    options: &VerifyOptions,
+) -> Result<()> {
+    let dir = locator_cache_dir(options);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let content_sha256 = hex::encode(Sha256::digest(bytes));
+    let blob_path = locator_blob_path(url, &content_sha256, options);
+    fs::write(&blob_path, bytes).with_context(|| format!("write {}", blob_path.display()))?;
+
+    let fetched_at_unix_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let index = LocatorCacheIndex {
+        url: url.to_string(),
+        content_digest: upstream_digest.to_string(),
+        content_sha256,
+        fetched_at_unix_secs,
+    };
+    let index_path = locator_index_path(url, options);
+    let index_bytes = serde_json::to_vec(&index).context("serialize component locator cache index")?;
+    fs::write(&index_path, index_bytes)
+        .with_context(|| format!("write {}", index_path.display()))?;
+    if cache_trace_enabled() {
+        eprintln!(
+            "CMW component cache: STORED `{url}` at digest {upstream_digest} (sha256 {})",
+            index.content_sha256
+        );
+    }
+    Ok(())
+}
+
+fn load_hash_component_from_cache(
     component_id: &str,
     options: &VerifyOptions,
 ) -> Result<Option<Vec<u8>>> {
-    let path = component_cache_path(component_id, options);
+    let path = hash_component_cache_path(component_id, options);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -657,7 +858,11 @@ fn load_component_from_cache(
     Ok(Some(bytes))
 }
 
-fn cache_component_bytes(component_id: &str, bytes: &[u8], options: &VerifyOptions) -> Result<()> {
+fn cache_hash_component_bytes(
+    component_id: &str,
+    bytes: &[u8],
+    options: &VerifyOptions,
+) -> Result<()> {
     let resolved_component_id = component_id_for_bytes(bytes);
     if resolved_component_id != component_id {
         bail!(
@@ -665,7 +870,7 @@ fn cache_component_bytes(component_id: &str, bytes: &[u8], options: &VerifyOptio
         );
     }
 
-    let path = component_cache_path(component_id, options);
+    let path = hash_component_cache_path(component_id, options);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -679,11 +884,15 @@ fn cache_component_bytes(component_id: &str, bytes: &[u8], options: &VerifyOptio
     Ok(())
 }
 
-fn fetch_component_from_oci(component_id: &str, hint: Option<&str>) -> Result<Vec<u8>> {
+fn fetch_hash_component_from_oci(
+    component_id: &str,
+    hash: &[u8; 32],
+    hint: Option<&str>,
+) -> Result<Vec<u8>> {
     let base = hint.unwrap_or(DEFAULT_COMPONENT_OCI_BASE);
     let repository = parse_component_repository_base(base)
         .with_context(|| format!("parse OCI component repository base `{base}`"))?;
-    let version = component_version_for_id(component_id)
+    let version = component_version_for_hash(hash)
         .with_context(|| format!("derive package version for `{component_id}`"))?;
     let bytes = run_async_result(fetch_component_bytes_via_wasm_pkg(repository, version))
         .context("fetch OCI component via wasm_pkg_client")?;
@@ -698,12 +907,8 @@ fn fetch_component_from_oci(component_id: &str, hint: Option<&str>) -> Result<Ve
     Ok(bytes)
 }
 
-fn component_version_for_id(component_id: &str) -> Result<WasmPkgVersion> {
-    validate_component_id(component_id)?;
-    let digest = component_id
-        .strip_prefix(COMPONENT_ID_PREFIX)
-        .ok_or_else(|| anyhow!("component_id must start with `{COMPONENT_ID_PREFIX}`"))?;
-    let version = format!("0.0.0-component.sha{digest}");
+fn component_version_for_hash(hash: &[u8; 32]) -> Result<WasmPkgVersion> {
+    let version = format!("0.0.0-component.sha{}", hex::encode(hash));
     version
         .parse()
         .with_context(|| format!("parse mapped package version `{version}`"))
@@ -809,6 +1014,92 @@ fn make_component_package_ref(namespace: &str, name: &str) -> Result<WasmPkgPack
         name.parse()
             .with_context(|| format!("parse package name `{name}`"))?,
     ))
+}
+
+/// Version selection for URL-form component locators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ComponentVersionSpec {
+    /// `<scheme>://.../pkg:<semver>` — pinned to an exact semver release.
+    Pinned(WasmPkgVersion),
+    /// `<scheme>://.../pkg` — pick the highest non-yanked version known to the
+    /// registry at probe time. Suitable for floating "latest" deployments.
+    Latest,
+}
+
+#[derive(Debug)]
+struct ComponentReleaseProbe {
+    version: WasmPkgVersion,
+    content_digest: String,
+}
+
+/// Parse an OCI URL component locator into a repository and a version spec.
+///
+/// The URL format is `<scheme>://<registry>/[<prefix>/]<namespace>/<package>[:<semver>]`
+/// (or `file://<absolute-path>/<namespace>/<package>[:<semver>]`). When the
+/// `:<semver>` suffix is omitted the verifier will probe the registry to find
+/// the latest non-yanked release.
+fn parse_component_locator(url: &str) -> Result<(ComponentRepository, ComponentVersionSpec)> {
+    let (base, version_spec) = split_locator_version(url)?;
+    let repository = parse_component_repository_base(&base)
+        .with_context(|| format!("parse OCI component repository `{base}`"))?;
+    Ok((repository, version_spec))
+}
+
+fn split_locator_version(url: &str) -> Result<(String, ComponentVersionSpec)> {
+    // The version suffix sits on the final path segment after the last `/`.
+    // We only consider a `:` after the last `/` so we don't confuse it with a
+    // registry port (e.g. `127.0.0.1:5000`).
+    let last_slash = url
+        .rfind('/')
+        .ok_or_else(|| anyhow!("component locator `{url}` is missing a path"))?;
+    let (head, tail) = url.split_at(last_slash + 1);
+    if let Some(colon) = tail.find(':') {
+        let (name, version_str) = tail.split_at(colon);
+        let version_str = &version_str[1..];
+        if version_str.is_empty() {
+            bail!("component locator `{url}` has an empty version after `:`");
+        }
+        let version: WasmPkgVersion = version_str
+            .parse()
+            .with_context(|| format!("parse component locator version `{version_str}`"))?;
+        Ok((format!("{head}{name}"), ComponentVersionSpec::Pinned(version)))
+    } else {
+        Ok((url.to_string(), ComponentVersionSpec::Latest))
+    }
+}
+
+async fn probe_component_release(
+    repository: ComponentRepository,
+    version_spec: ComponentVersionSpec,
+) -> Result<ComponentReleaseProbe> {
+    let (client, package) = build_wasm_pkg_client(repository)?;
+    let version = match version_spec {
+        ComponentVersionSpec::Pinned(version) => version,
+        ComponentVersionSpec::Latest => {
+            let mut versions = client
+                .list_all_versions(&package)
+                .await
+                .with_context(|| format!("list versions for `{package}`"))?;
+            versions.retain(|info| !info.yanked);
+            if versions.is_empty() {
+                bail!("no published versions for `{package}`");
+            }
+            versions.sort();
+            versions
+                .into_iter()
+                .next_back()
+                .map(|info| info.version)
+                .expect("non-empty after retain check")
+        }
+    };
+    let release = client
+        .get_release(&package, &version)
+        .await
+        .with_context(|| format!("resolve release `{package}@{version}`"))?;
+    Ok(ComponentReleaseProbe {
+        version: release.version,
+        content_digest: release.content_digest.to_string(),
+    })
 }
 
 async fn fetch_component_bytes_via_wasm_pkg(
@@ -960,9 +1251,10 @@ fn decode_base64url(input: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_indicator, component_id_for_bytes, component_version_for_id,
-        parse_cbor_trustmee_eat, parse_component_repository_base, parse_media_type, CborValue,
-        ComponentRepository, ComponentRepositoryProtocol, ExternalCmwIndicator, Integer,
+        classify_indicator, component_id_for_bytes, component_version_for_hash,
+        parse_cbor_trustmee_eat, parse_component_locator, parse_component_repository_base,
+        parse_media_type, CborValue, ComponentIdentifier, ComponentRepository,
+        ComponentRepositoryProtocol, ComponentVersionSpec, ExternalCmwIndicator, Integer,
         RecordRole, DEFAULT_COMPONENT_OCI_BASE, TRUSTMEE_CBOR_KEY_COMPONENT_ID,
         TRUSTMEE_CBOR_KEY_EAT_PROFILE, TRUSTMEE_CBOR_KEY_EVIDENCE, TRUSTMEE_CBOR_KEY_EVIDENCE_TYPE,
         TRUSTMEE_EAT_PROFILE,
@@ -1083,10 +1375,17 @@ mod tests {
     }
 
     #[test]
-    fn component_version_for_id_maps_digest_to_semver() {
-        let component_id =
-            "component-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let version = component_version_for_id(component_id).expect("derive package version");
+    fn component_version_for_hash_maps_digest_to_semver() {
+        let mut hash = [0u8; 32];
+        for (idx, byte) in hash.iter_mut().enumerate() {
+            *byte = (idx as u8).wrapping_mul(0x11);
+        }
+        // Reset to the canonical 0123… pattern used by the previous test.
+        hash = hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .expect("decode hex")
+            .try_into()
+            .expect("32 bytes");
+        let version = component_version_for_hash(&hash).expect("derive package version");
         assert_eq!(
             version.to_string(),
             "0.0.0-component.sha0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -1094,13 +1393,92 @@ mod tests {
     }
 
     #[test]
-    fn component_version_for_id_rejects_invalid_component_id() {
-        let err = component_version_for_id("component-NOT-HEX")
-            .expect_err("invalid component_id must fail");
+    fn component_identifier_parse_accepts_hash_form() {
+        let id = ComponentIdentifier::parse(
+            "component-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .expect("parse hash component_id");
+        match id {
+            ComponentIdentifier::Hash(hash) => {
+                assert_eq!(
+                    hex::encode(hash),
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                );
+            }
+            other => panic!("expected hash form, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn component_identifier_parse_accepts_oci_url() {
+        let id = ComponentIdentifier::parse("oci://ghcr.io/trustmee/verifier-components")
+            .expect("parse OCI URL component_id");
+        match id {
+            ComponentIdentifier::Locator(url) => {
+                assert_eq!(url, "oci://ghcr.io/trustmee/verifier-components");
+            }
+            other => panic!("expected locator form, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn component_identifier_parse_rejects_unknown_form() {
+        let err = ComponentIdentifier::parse("component-NOT-HEX")
+            .expect_err("invalid hex digest must fail");
         assert!(
             format!("{err:#}").contains("lowercase SHA-256 digest"),
             "unexpected error: {err:#}"
         );
+
+        let err = ComponentIdentifier::parse("ftp://example.com/x/y")
+            .expect_err("unknown scheme must fail");
+        assert!(
+            format!("{err:#}").contains("must be either"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn parse_component_locator_extracts_optional_pinned_version() {
+        let (repo, version_spec) =
+            parse_component_locator("oci://ghcr.io/webassembly/trustmee/verifier-components:1.2.3")
+                .expect("parse locator with version");
+        match repo {
+            ComponentRepository::Remote {
+                registry,
+                package,
+                namespace_prefix,
+                ..
+            } => {
+                assert_eq!(registry.to_string(), "ghcr.io");
+                assert_eq!(package.to_string(), "trustmee:verifier-components");
+                assert_eq!(namespace_prefix.as_deref(), Some("webassembly/"));
+            }
+            other => panic!("expected remote repository, got {other:?}"),
+        }
+        match version_spec {
+            ComponentVersionSpec::Pinned(version) => assert_eq!(version.to_string(), "1.2.3"),
+            ComponentVersionSpec::Latest => panic!("expected pinned version"),
+        }
+
+        let (_repo, version_spec) =
+            parse_component_locator("oci://ghcr.io/trustmee/verifier-components")
+                .expect("parse locator without version");
+        assert!(matches!(version_spec, ComponentVersionSpec::Latest));
+    }
+
+    #[test]
+    fn parse_component_locator_does_not_confuse_registry_port_with_version() {
+        let (repo, version_spec) =
+            parse_component_locator("oci+http://127.0.0.1:5000/trustmee/components")
+                .expect("parse locator with port-bearing registry");
+        match repo {
+            ComponentRepository::Remote { registry, .. } => {
+                assert_eq!(registry.to_string(), "127.0.0.1:5000");
+            }
+            other => panic!("expected remote repository, got {other:?}"),
+        }
+        assert!(matches!(version_spec, ComponentVersionSpec::Latest));
     }
 
     #[test]
@@ -1142,7 +1520,7 @@ mod tests {
 
         let parsed = parse_cbor_trustmee_eat(&bytes).expect("parse CBOR EAT");
         assert_eq!(
-            parsed.component_id,
+            parsed.component_id.as_str(),
             "component-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
         assert_eq!(parsed.evidence_media_type, "application/octet-stream");

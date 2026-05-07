@@ -1,7 +1,7 @@
 {
   "signers": [
     {
-      "allow_network": false,
+      "allow_network": true,
       "fuel": -1,
       "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAeO6e6M3OSX/Domuv/sTYHAY+LRmiICsywrjhgjQnJEI=\n-----END PUBLIC KEY-----\n",
       "valid_until": "2035-01-01T00:00:00Z"
