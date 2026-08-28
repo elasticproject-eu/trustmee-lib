@@ -81,7 +81,18 @@ Execution policy:
 
 ## OCI package mapping
 
-The TrustMee wire format stays digest-based. The host maps that digest onto `wasm_pkg_client` package coordinates at fetch time:
+TrustMee can identify an unstapled verifier component in two ways:
+
+- `component-<sha256-hex>`: content-addressed hash form. The host maps the hash to a package version and verifies that fetched bytes hash back to the same `component_id`.
+- `oci://...`: locator form. The `component_id` is an OCI URL, and the host fetches the artifact named by that URL. If the URL omits `:<semver>`, the host probes the registry and selects the highest non-yanked semver version currently published.
+
+Use the hash form when the attestation input must be tied to exact bytes. Use
+the locator form when you want TrustMee to follow registry updates, usually
+with a component-signature trust store or a policy that accepts the resolved
+component hash.
+
+For hash-form IDs, the host maps the digest onto `wasm_pkg_client` package
+coordinates at fetch time:
 
 - repository base: `oci://<registry>/<prefix...>/<namespace>/<package>`
 - Wasm package ref: `<namespace>:<package>`
@@ -99,6 +110,13 @@ Examples:
 - `file:///tmp/local-registry/acme/trustmee-verifier-components`
   - local backend root: `/tmp/local-registry`
   - package: `acme:trustmee-verifier-components`
+- `oci://docker.io/acme/tdx-verifier-component`
+  - package: `acme:tdx-verifier-component`
+  - hash-form version: `0.0.0-component.sha0123...`
+  - locator-form latest version: highest non-yanked semver published for `acme:tdx-verifier-component`
+- `oci://docker.io/acme/tdx-verifier-component:1.2.3`
+  - package: `acme:tdx-verifier-component`
+  - locator-form pinned version: `1.2.3`
 
 ## Recommended registry
 
@@ -111,16 +129,19 @@ For public or shared verifier components, use GitHub Container Registry (`ghcr.i
 
 For private internal deployments, use either private GHCR or a self-hosted OCI registry such as Harbor. The TrustMee client-side mapping stays the same.
 
-## Publishing components to GHCR
+Docker Hub also works as an OCI registry. Use `oci://docker.io/<dockerhub-user>/<package>` as the TrustMee repository base or locator, and publish with the same Wasm package coordinates: `<dockerhub-user>:<package>`.
 
-1. Choose a base such as `oci://ghcr.io/<github-owner>/trustmee-verifier-components`.
+## Publishing components to an OCI registry
+
+1. Choose a base such as `oci://ghcr.io/<github-owner>/trustmee-verifier-components` or `oci://docker.io/<dockerhub-user>/tdx-verifier-component`.
 2. Build the Wasm component and compute its TrustMee `component_id`.
-3. Convert that digest to the package version `0.0.0-component.sha<sha256>`.
-4. Publish the component to package `<github-owner>:trustmee-verifier-components` at that version.
+3. Publish it using one of the two supported lookup styles:
+   - Hash form: convert the digest to package version `0.0.0-component.sha<sha256>`.
+   - Locator form: publish a normal semver package version such as `1.2.3`. TrustMee can fetch that exact version with `:1.2.3`, or the latest non-yanked semver when no version is present in the locator URL.
 
 The simplest flow uses `wkg` from `wasm-pkg-tools`.
 
-Example config at `~/.config/wasm-pkg/config.toml`:
+Example config at `~/.config/wasm-pkg/config.toml` for GHCR:
 
 ```toml
 [registry."ghcr.io"]
@@ -129,13 +150,90 @@ type = "oci"
 auth = { username = "<github-username>", password = "<github-pat-with-write:packages>" }
 ```
 
-Example publish command:
+Example config for Docker Hub:
+
+```toml
+[registry."docker.io"]
+type = "oci"
+[registry."docker.io".oci]
+auth = { username = "<dockerhub-username>", password = "<dockerhub-token-or-password>" }
+```
+
+### Option 1: hash-based publish and fetch
+
+Publish the component under the deterministic version derived from its SHA-256:
 
 ```bash
+sha256="$(sha256sum ./path/to/verifier_component.wasm | awk '{print $1}')"
+
 wkg publish ./path/to/verifier_component.wasm \
-  --package <github-owner>:trustmee-verifier-components@0.0.0-component.sha<sha256> \
+  --package <github-owner>:trustmee-verifier-components@0.0.0-component.sha${sha256} \
   --registry ghcr.io
 ```
+
+Docker Hub example:
+
+```bash
+sha256="$(sha256sum ./path/to/tdx_verifier_component.wasm | awk '{print $1}')"
+
+wkg publish ./path/to/tdx_verifier_component.wasm \
+  --package <dockerhub-user>:tdx-verifier-component@0.0.0-component.sha${sha256} \
+  --registry docker.io
+```
+
+Then the CMW EAT uses the hash-form `component_id`:
+
+```json
+{
+  "component_id": "component-<sha256>"
+}
+```
+
+Run the verifier with the matching repository base so TrustMee can map that
+hash to `0.0.0-component.sha<sha256>` and fetch it:
+
+```bash
+cargo run -p wasm-verification-component -- \
+  --input input.cmw.json \
+  --component-repository-hint oci://docker.io/<dockerhub-user>/tdx-verifier-component
+```
+
+TrustMee rejects the fetched artifact if its bytes do not hash to the
+`component_id`.
+
+### Option 2: locator-based publish and fetch latest
+
+Publish the component under a normal semver version:
+
+```bash
+wkg publish ./path/to/tdx_verifier_component.signed.wasm \
+  --package <dockerhub-user>:tdx-verifier-component-signed@1.2.3 \
+  --registry docker.io
+```
+
+Then put the OCI locator directly in the CMW EAT `component_id`:
+
+```json
+{
+  "component_id": "oci://docker.io/<dockerhub-user>/tdx-verifier-component-signed"
+}
+```
+
+With no `:<semver>` suffix, TrustMee probes Docker Hub and fetches the latest
+non-yanked semver version. To pin a specific release instead, include the
+version:
+
+```json
+{
+  "component_id": "oci://docker.io/<dockerhub-user>/tdx-verifier-component-signed:1.2.3"
+}
+```
+
+Locator mode does not compare fetched bytes to a hash in the input. For mutable
+"latest" deployments, use a `--component-trust-store` that pins trusted signer
+keys, or make sure your policy accepts the resolved `verifier_component_sha256`
+claim. The locator suffix is a Wasm package semver, not Docker's `:latest` tag.
+Stapled `application/wasm` endorsements are not allowed with locator-form IDs.
 
 Notes:
 
